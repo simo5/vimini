@@ -135,13 +135,14 @@ customizations.
     ```
 
 9.  **Project Configuration (`ViminiConfig`)**:
-    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code and running tests when invoked by chat tools (`build_code` and `test_code`), the directory path where temporary git worktrees can be created, and the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
+    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), the directory path where temporary git worktrees can be created (`worktree`), and the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
     ```json
     {
       "version": "0.1",
       "configuration": {
         "build-command": "make -j$(nproc)",
         "test-command": "pytest",
+        "test-timeout": 60,
         "compilation-needed": false,
         "worktree": "~/.var/vimini/worktree",
         "commit-trailer": "Assisted-by: {model}"

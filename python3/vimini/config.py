@@ -668,6 +668,17 @@ def _truncate_72(line):
     return line[:72] if len(line) > 72 else line
 
 
+def _integer_range_hint(min_val, max_val):
+    """Builds a human readable range hint from schema bounds."""
+    if min_val is not None and max_val is not None:
+        return f" between {min_val} and {max_val}"
+    if min_val is not None:
+        return f" greater than or equal to {min_val}"
+    if max_val is not None:
+        return f" less than or equal to {max_val}"
+    return ""
+
+
 def _format_command_tree(key, val, default_desc=""):
     lines = []
     if isinstance(val, str) and val.strip():
@@ -1034,6 +1045,53 @@ def edit_config_option():
             util.display_message(f"Set '{key}' to {repr(next_val)}")
             return
 
+        if schema_type == "integer":
+            cur_str = (
+                str(current_val)
+                if current_val is not None
+                else str(schema_info.get("default") or "")
+            )
+            safe_prompt = f"Enter value for {key}: ".replace("'", "''")
+            safe_default = cur_str.replace("'", "''")
+            new_val = vim.eval(f"input('{safe_prompt}', '{safe_default}')")
+
+            if new_val is None:
+                return
+
+            new_val_str = _to_str(new_val).strip()
+            if not new_val_str:
+                util.display_message("Edit cancelled.")
+                return
+
+            min_val = schema_info.get("min")
+            max_val = schema_info.get("max")
+            error_msg = (
+                f"Invalid '{key}': must be a positive integer"
+                f"{_integer_range_hint(min_val, max_val)}."
+            )
+
+            try:
+                parsed_val = int(new_val_str)
+            except (ValueError, TypeError):
+                util.display_message(error_msg, error=True)
+                return
+
+            if (min_val is not None and parsed_val < min_val) or (
+                max_val is not None and parsed_val > max_val
+            ):
+                util.display_message(error_msg, error=True)
+                return
+
+            _VIMINI_PENDING_PROJECT_CONFIG[key] = parsed_val
+            _refresh_config_buffer(win, line_num, col)
+            val_display = (
+                repr(parsed_val)
+                if _VIMINI_PENDING_PROJECT_CONFIG[key] is not None
+                else "(not set)"
+            )
+            util.display_message(f"Set '{key}' to {val_display}")
+            return
+
         if isinstance(current_val, (dict, list)):
             edit_config_as_json()
             return
@@ -1052,7 +1110,8 @@ def edit_config_option():
 
         new_val_str = new_val.strip()
         if not new_val_str:
-            _VIMINI_PENDING_PROJECT_CONFIG[key] = None
+            util.display_message("Edit cancelled.")
+            return
         else:
             if (new_val_str.startswith("{") and new_val_str.endswith("}")) or (
                 new_val_str.startswith("[") and new_val_str.endswith("]")

@@ -1,11 +1,15 @@
 import os
 import json
 import queue
+import signal
 import subprocess
+import threading
+import time
 import logging
 import tempfile
 import sys
 from vimini.common.util import (
+    DEFAULT_TEST_TIMEOUT,
     get_project_root,
     get_project_name,
     get_project_config,
@@ -417,6 +421,101 @@ def validate_patch_is_safe(temp_file_path, project_root=None):
     return True, "Patch is safe."
 
 
+def _terminate_process_tree(proc, use_process_group=True, grace_period=2.0):
+    """
+    Terminates a subprocess and any child processes in its process group.
+    Sends SIGTERM first, waits up to grace_period seconds for exit, then sends
+    SIGKILL if the process or any member of its process group is still alive.
+
+    Note: On non-POSIX systems, process groups are not supported and process
+    tree termination falls back to proc.terminate() and proc.kill(); grandchildren
+    spawned under shell=True may survive.
+    The worst-case blocking duration is grace_period + 2.0s inside the session thread.
+    """
+    if proc is None:
+        return
+
+    if os.name == "posix":
+        pgid = None
+        current_pgrp = os.getpgrp()
+        if use_process_group and isinstance(proc.pid, int) and proc.pid > 0:
+            try:
+                candidate = os.getpgid(proc.pid)
+            except OSError:
+                # With start_new_session=True, the session/group ID equals proc.pid;
+                # proc may have already exited while descendants remain in its group.
+                candidate = proc.pid
+            if candidate != current_pgrp:
+                pgid = candidate
+
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        end_time = time.monotonic() + grace_period
+        while time.monotonic() < end_time:
+            proc_done = proc.poll() is not None
+            pg_alive = False
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, 0)
+                    pg_alive = True
+                except ProcessLookupError:
+                    pg_alive = False
+                except OSError:
+                    pg_alive = not proc_done
+            if proc_done and not pg_alive:
+                return
+            time.sleep(0.05)
+
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=grace_period)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
 class ChatSession(CommSession):
     def __init__(self, req_id, result_queue, agent_config=None, request=None):
         super().__init__(
@@ -428,7 +527,7 @@ class ChatSession(CommSession):
         self.project_root = None
         self.chat_history = None
 
-    def execute_project_tool(self, tool, cmd, current_req_id, conn):
+    def execute_project_tool(self, tool, cmd, current_req_id, conn, timeout=None):
         if tool == "build_code":
             tool_label = "build"
         elif tool == "fix_format":
@@ -457,30 +556,89 @@ class ChatSession(CommSession):
             )
             return f"The tool '{tool}' is not available for this project because no {tool_label} command is configured in project options."
 
+        if tool == "test_code":
+            if timeout is None:
+                timeout = get_project_config(
+                    "test-timeout",
+                    start_dir=project_root,
+                    default=DEFAULT_TEST_TIMEOUT,
+                )
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or timeout <= 0
+            ):
+                timeout = DEFAULT_TEST_TIMEOUT
+
+        exec_notice = (
+            f"\n[Executing {tool_label} command: {cmd} (timeout: {timeout}s)...]\n"
+            if timeout is not None
+            else f"\n[Executing {tool_label} command: {cmd}...]\n"
+        )
         self.send_response(
             current_req_id,
             conn,
             result={
                 "status": "chunk",
-                "text": f"\n[Executing {tool_label} command: {cmd}...]\n",
+                "text": exec_notice,
                 "tool_output": True,
             },
         )
 
+        timed_out = False
+        output_lines = []
+        returncode = -1
+        proc = None
+        reader_thread = None
+        use_process_group = os.name == "posix"
         try:
-            proc = subprocess.Popen(
-                cmd,
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                cwd=project_root,
-                errors="replace",
-            )
+            popen_kwargs = {
+                "shell": True,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "cwd": project_root,
+                "errors": "replace",
+            }
+            if use_process_group:
+                popen_kwargs["start_new_session"] = True
 
-            output_lines = []
-            for line in iter(proc.stdout.readline, ""):
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+
+            line_queue = queue.Queue()
+
+            def _read_stdout():
+                try:
+                    if proc.stdout is not None:
+                        for line in iter(proc.stdout.readline, ""):
+                            line_queue.put(line)
+                except Exception:
+                    pass
+                finally:
+                    line_queue.put(None)
+
+            reader_thread = threading.Thread(target=_read_stdout, daemon=True)
+            reader_thread.start()
+
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
+
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        line = line_queue.get(timeout=remaining)
+                    except queue.Empty:
+                        timed_out = True
+                        break
+                else:
+                    line = line_queue.get()
+
+                if line is None:
+                    break
                 output_lines.append(line)
                 self.send_response(
                     current_req_id,
@@ -488,10 +646,53 @@ class ChatSession(CommSession):
                     result={"status": "chunk", "text": line, "tool_output": True},
                 )
 
-            proc.wait()
+            if not timed_out:
+                if deadline is not None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        proc.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                else:
+                    proc.wait()
+
+            if timed_out:
+                logger.warning(
+                    f"{tool_label.capitalize()} command '{cmd}' timed out after {timeout}s; terminating child process."
+                )
+                _terminate_process_tree(proc, use_process_group=use_process_group)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(proc.stdout, "fileno"):
+                            os.close(proc.stdout.fileno())
+                    except Exception:
+                        pass
+                reader_thread.join(timeout=0.5)
+                while True:
+                    try:
+                        line = line_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if line is None:
+                        break
+                    output_lines.append(line)
+                    self.send_response(
+                        current_req_id,
+                        conn,
+                        result={"status": "chunk", "text": line, "tool_output": True},
+                    )
+            else:
+                reader_thread.join(timeout=0.5)
+
             returncode = proc.returncode
             full_output = "".join(output_lines).strip()
         except Exception as e:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_tree(proc, use_process_group=use_process_group)
             err_text = f"Execution error: {e}\n"
             self.send_response(
                 current_req_id,
@@ -499,7 +700,32 @@ class ChatSession(CommSession):
                 result={"status": "chunk", "text": err_text, "tool_output": True},
             )
             returncode = -1
-            full_output = err_text.strip()
+            partial = "".join(output_lines).strip()
+            if partial:
+                full_output = f"{partial}\n\n{err_text.strip()}"
+            else:
+                full_output = err_text.strip()
+        finally:
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+
+        if timed_out:
+            chat_msg = f"\n[{tool_label.capitalize()} command timed out after {timeout} seconds and was terminated]\n"
+            self.send_response(
+                current_req_id,
+                conn,
+                result={"status": "chunk", "text": chat_msg, "tool_output": True},
+            )
+            timeout_msg = (
+                f"{tool_label.capitalize()} command '{cmd}' timed out after {timeout} seconds "
+                f"and the process was terminated."
+            )
+            if full_output:
+                return f"{timeout_msg}\n\nPartial Command Output:\n{full_output}"
+            return timeout_msg
 
         status_str = (
             "succeeded" if returncode == 0 else f"failed with exit code {returncode}"
@@ -583,13 +809,18 @@ class ChatSession(CommSession):
                     "- `build_code`: Not configured and compilation is not needed."
                 )
 
+            test_timeout = get_project_config(
+                "test-timeout",
+                start_dir=self.project_root,
+                default=DEFAULT_TEST_TIMEOUT,
+            )
             if test_config:
                 if test_config["type"] == "alternatives":
                     alts_str = ", ".join(
                         repr(a["command"]) for a in test_config.get("alternatives", [])
                     )
                     tools_info.append(
-                        f"- `test_code`: Alternative test commands available: {alts_str}. Select one via `command` parameter (all-or-nothing, no extra options)."
+                        f"- `test_code`: Alternative test commands available: {alts_str}. Select one via `command` parameter (all-or-nothing, no extra options). Timeout: {test_timeout}s."
                     )
                 elif test_config["type"] == "command_with_options":
                     opts_str = ", ".join(
@@ -597,11 +828,11 @@ class ChatSession(CommSession):
                         for opt in test_config.get("options", [])
                     )
                     tools_info.append(
-                        f"- `test_code`: Base command: '{test_config['command']}'. Available options/arguments: {opts_str or 'none'}."
+                        f"- `test_code`: Base command: '{test_config['command']}'. Available options/arguments: {opts_str or 'none'}. Timeout: {test_timeout}s."
                     )
                 else:
                     tools_info.append(
-                        f"- `test_code`: Simple command '{test_config['command']}'. Accepts no options."
+                        f"- `test_code`: Simple command '{test_config['command']}'. Accepts no options. Timeout: {test_timeout}s."
                     )
             else:
                 tools_info.append("- `test_code`: No test command configured.")

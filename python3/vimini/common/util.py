@@ -13,6 +13,7 @@ import difflib
 
 PROJECTS_DIR = os.path.expanduser("~/.var/vimini/projects")
 CURRENT_PROJECT_DATA_VERSION = "0.1"
+DEFAULT_TEST_TIMEOUT = 60
 
 PROJECT_CONFIG_SCHEMA = {
     "build-command": {
@@ -40,6 +41,16 @@ PROJECT_CONFIG_SCHEMA = {
         "default": "Ask",
         "type": "choice",
         "choices": ["Ask", "Allow", "Deny"],
+    },
+    "test-timeout": {
+        "label": "Test Timeout",
+        "description": (
+            "Maximum timeout in seconds for test execution (default 60, range 1-3600)"
+        ),
+        "default": DEFAULT_TEST_TIMEOUT,
+        "type": "integer",
+        "min": 1,
+        "max": 3600,
     },
     "format-command": {
         "label": "Format Command",
@@ -257,12 +268,52 @@ def get_project_config(key, project_name=None, start_dir=None, default=None):
                 val = default
 
         schema_info = PROJECT_CONFIG_SCHEMA.get(key, {})
-        if schema_info.get("type") == "boolean" and val is not None:
+        schema_type = schema_info.get("type")
+        if schema_type == "boolean" and val is not None:
             if isinstance(val, bool):
                 return val
             if isinstance(val, str):
                 return val.strip().lower() in ("true", "1", "yes", "on")
             return bool(val)
+        if schema_type == "integer" and val is not None:
+            if isinstance(val, bool):
+                return schema_info.get("default", default)
+            try:
+                parsed_float = float(val)
+                parsed_int = (
+                    int(parsed_float)
+                    if parsed_float.is_integer()
+                    else int(round(parsed_float))
+                )
+            except (TypeError, ValueError, OverflowError):
+                return schema_info.get("default", default)
+
+            # Bounds are declared by the schema, so each integer option defines
+            # its own range instead of inheriting test-timeout semantics. Any
+            # out-of-range value is clamped to the nearest declared bound.
+            min_val = schema_info.get("min")
+            if min_val is not None and parsed_int < min_val:
+                logging.getLogger("vimini").warning(
+                    "Configuration '%s' value %s is below minimum %s; clamping to %s.",
+                    key,
+                    val,
+                    min_val,
+                    min_val,
+                )
+                return min_val
+
+            max_val = schema_info.get("max")
+            if max_val is not None and parsed_int > max_val:
+                logging.getLogger("vimini").warning(
+                    "Configuration '%s' value %s exceeds maximum %s; clamping to %s.",
+                    key,
+                    val,
+                    max_val,
+                    max_val,
+                )
+                return max_val
+
+            return parsed_int
         return val
     return default
 
