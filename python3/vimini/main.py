@@ -325,7 +325,7 @@ def _send_channel_request(req_dict, silent=False):
         return False
     try:
         util.log_info(f"Sending channel request: {req_dict}")
-        safe_json = json.dumps(req_dict)
+        safe_json = json.dumps(req_dict, default=util.to_str)
         vim.command(
             f"call ch_sendexpr(g:vimini_channel, json_decode({json.dumps(safe_json)}))"
         )

@@ -26,6 +26,7 @@ from vimini.common.util import (
     generate_diff_for_file,
 )
 from vimini.agent.comms import CommSession
+from vimini.common.sanitize import sanitize_commit_subject
 from vimini.common.backends import (
     get_client,
     Tool,
@@ -42,6 +43,89 @@ logger = logging.getLogger("vimini_agent")
 def create_generation_config(**kwargs):
     """Generic configuration dictionary helper for backwards compatibility."""
     return kwargs
+
+
+def _commit_permission(project_root=None):
+    """Returns normalized commit-permission: 'user-only', 'ask', 'allow', or 'deny'."""
+    perm = get_project_config(
+        "commit-permission", start_dir=project_root, default="User-Only"
+    )
+    perm_val = str(perm).strip().lower() if perm else "user-only"
+    if perm_val in ("allow", "ask", "deny", "user-only"):
+        return perm_val
+    return "user-only"
+
+
+def _format_propose_commit_outcome(next_params, is_approved, turn_state):
+    """
+    Evaluates the result of a propose_commit action (approved, refused with feedback,
+    cancelled, or error) and updates turn_state.
+    Returns (outcome_text, should_retry).
+    """
+    feedback = (
+        next_params.get("feedback") or next_params.get("reason")
+        if isinstance(next_params, dict)
+        else None
+    )
+    error_msg = next_params.get("error") if isinstance(next_params, dict) else None
+    commit_result = next_params.get("result") if isinstance(next_params, dict) else None
+    allow_retry = (
+        bool(next_params.get("allow_commit_retry", False))
+        if isinstance(next_params, dict)
+        else False
+    )
+
+    if is_approved:
+        turn_state["commit_turn_allowed"] = False
+        if isinstance(commit_result, dict):
+            summary = commit_result.get("summary", "Commit successful.")
+            committed = commit_result.get("committed_files") or []
+            excluded = commit_result.get("excluded_files") or []
+            final_msg = commit_result.get("commit_message", "")
+            res_lines = [f"Commit succeeded: {summary}"]
+            if committed:
+                res_lines.append(f"Committed files: {', '.join(committed)}")
+            if excluded:
+                res_lines.append(
+                    "Excluded files (removed from commit by user and left unstaged): "
+                    + ", ".join(excluded)
+                )
+            if final_msg:
+                res_lines.append(f"Final commit message:\n{final_msg}")
+            return "\n".join(res_lines), False
+        elif commit_result:
+            return str(commit_result), False
+        else:
+            return "Commit succeeded.", False
+    elif feedback:
+        if allow_retry:
+            turn_state["commit_turn_allowed"] = True
+            turn_state["commit_tool_called"] = False
+            turn_state["commit_missing_tool_retries"] = 0
+            msg = (
+                "Commit was refused by the user (staged changes have been reverted) "
+                f"with the following feedback:\n{feedback}\n"
+                "You may address the feedback and call propose_commit again if appropriate."
+            )
+            return msg, True
+        else:
+            turn_state["commit_turn_allowed"] = False
+            msg = (
+                "Commit was refused by the user (staged changes have been reverted) "
+                f"with the following feedback:\n{feedback}\n"
+                "Do not retry committing unless the user asks."
+            )
+            return msg, False
+    elif error_msg:
+        turn_state["commit_turn_allowed"] = False
+        return error_msg, False
+    else:
+        turn_state["commit_turn_allowed"] = False
+        msg = (
+            "Commit was cancelled by the user without feedback "
+            "(staged changes have been reverted). Do not retry committing unless the user asks."
+        )
+        return msg, False
 
 
 def generate_tool_declaration_schema(tool_label, tool_config):
@@ -367,6 +451,34 @@ def get_agent_tools(project_root=None):
                 ),
                 FunctionDeclaration(
                     name="fix_format", description=format_desc, parameters=format_schema
+                ),
+                FunctionDeclaration(
+                    name="propose_commit",
+                    description=(
+                        "Proposes a git commit with a subject and body to be reviewed and finalized "
+                        "by the user in an interactive commit buffer (where the user can edit the "
+                        "message, toggle file inclusion, or refuse with feedback). "
+                        "Only call this when permitted by project commit-permission or when the user "
+                        "has explicitly initiated a commit turn."
+                    ),
+                    parameters=Schema(
+                        type=Type.OBJECT,
+                        properties={
+                            "subject": Schema(
+                                type=Type.STRING,
+                                description="Single-line commit subject, 50 characters or less, summarizing the change. Do not add prefixes like 'feat:' or 'fix:'.",
+                            ),
+                            "body": Schema(
+                                type=Type.STRING,
+                                description="Brief description of the changes explaining the 'what' and 'why'.",
+                            ),
+                            "amend": Schema(
+                                type=Type.BOOLEAN,
+                                description="Optional. If true, amend the previous HEAD commit instead of creating a new commit (default false).",
+                            ),
+                        },
+                        required=["subject"],
+                    ),
                 ),
             ]
         )
@@ -861,6 +973,30 @@ class ChatSession(CommSession):
             else:
                 tools_info.append("- `fix_format`: No format command configured.")
 
+            commit_perm_lower = _commit_permission(self.project_root)
+            if commit_perm_lower == "deny":
+                commit_guideline = (
+                    "- `propose_commit`: Disabled (`commit-permission` is Deny). "
+                    "Do not call `propose_commit`."
+                )
+            elif commit_perm_lower == "allow":
+                commit_guideline = (
+                    "- `propose_commit`: Allowed (`commit-permission` is Allow). "
+                    "You may call `propose_commit` to propose commits; the user will always review and finalize the commit in an interactive buffer."
+                )
+            elif commit_perm_lower == "ask":
+                commit_guideline = (
+                    "- `propose_commit`: Ask (`commit-permission` is Ask). "
+                    "You may call `propose_commit` when appropriate; the user will be prompted to confirm before opening the interactive commit buffer."
+                )
+            else:
+                commit_guideline = (
+                    "- `propose_commit`: User-Only (`commit-permission` is User-Only). "
+                    "Do NOT call `propose_commit` on your own. Commits may only be proposed when the user "
+                    "explicitly initiates a commit turn (by pressing 'c' or using '/commit') or provides feedback after refusing a commit."
+                )
+            tools_info.append(commit_guideline)
+
             tools_summary = "\n".join(tools_info)
 
             if compilation_needed or build_config:
@@ -929,12 +1065,80 @@ class ChatSession(CommSession):
                     kwargs["history"] = self.chat_history
                 self.session = self.client.chats.create(**kwargs)
 
+        commit_mode = (
+            bool(params.get("commit_mode", False))
+            if isinstance(params, dict)
+            else False
+        )
+        commit_amend = (
+            bool(params.get("commit_amend", False))
+            if isinstance(params, dict)
+            else False
+        )
+        commit_regenerate = (
+            bool(params.get("commit_regenerate", False))
+            if isinstance(params, dict)
+            else False
+        )
+
+        if commit_mode:
+            commit_diff = params.get("commit_diff") or ""
+            commit_diff_stat = params.get("commit_diff_stat") or ""
+            commit_files = params.get("commit_files") or []
+            commit_diff_omitted = bool(params.get("commit_diff_omitted", False))
+
+            if commit_regenerate and not commit_amend:
+                action_desc = "regenerate the commit message for HEAD"
+            elif commit_amend:
+                action_desc = "amend HEAD with the staged changes"
+            else:
+                action_desc = "commit the currently staged changes"
+
+            parts = [
+                f"The user has initiated a git commit to {action_desc}.",
+                "Using our conversation context and the diff information below, call the `propose_commit` tool "
+                "with an appropriate `subject` and `body`.",
+                "",
+                "RULES:",
+                "1. The subject must be a single line, 50 characters or less, and summarize the change.",
+                "2. Do not add any prefixes like 'feat:' or 'fix:' to the subject.",
+                "3. The body should be a brief description of the changes, explaining the 'what' and 'why'.",
+                "4. Call the `propose_commit` tool directly with `subject` and `body`.",
+            ]
+            if prompt:
+                parts.append(f"\nADDITIONAL USER INSTRUCTIONS:\n{prompt}")
+            if commit_diff_stat:
+                parts.append(
+                    f"\n--- DIFF STAT ---\n{commit_diff_stat}\n--- END DIFF STAT ---"
+                )
+            elif commit_files:
+                parts.append("\nSTAGED FILES:\n" + "\n".join(commit_files))
+            if commit_diff:
+                parts.append(
+                    f"\n--- STAGED GIT DIFF ---\n{commit_diff}\n--- END STAGED GIT DIFF ---"
+                )
+            elif commit_diff_omitted:
+                parts.append(
+                    "\nNOTE: The full staged diff was omitted because it is large. "
+                    "Use the diff stat and conversation context above, or call `git_diff(staged=True, path=...)` "
+                    "to inspect specific files if needed before calling `propose_commit`."
+                )
+            prompt = "\n".join(parts)
+
         if not prompt:
             self.send_response(req_id, conn, result={"status": "ok", "text": ""})
             return
 
+        turn_state = {
+            "commit_turn_allowed": commit_mode,
+            "commit_mode": commit_mode,
+            "commit_tool_called": False,
+            "commit_missing_tool_retries": 0,
+        }
+
         def process_prompt_stream(current_prompt, current_req_id):
             pending_tool_calls = []
+            accumulated_text = ""
             try:
                 response_stream = self.session.send_message_stream(current_prompt)
                 for chunk in response_stream:
@@ -950,6 +1154,7 @@ class ChatSession(CommSession):
                                 },
                             )
                         if chunk.text:
+                            accumulated_text += chunk.text
                             self.send_response(
                                 current_req_id,
                                 conn,
@@ -985,12 +1190,14 @@ class ChatSession(CommSession):
                                 modified_text += part.text
 
                         if modified_text:
+                            accumulated_text += modified_text
                             self.send_response(
                                 current_req_id,
                                 conn,
                                 result={"status": "chunk", "text": modified_text},
                             )
                     elif getattr(chunk, "text", None):
+                        accumulated_text += chunk.text
                         self.send_response(
                             current_req_id,
                             conn,
@@ -1024,6 +1231,7 @@ class ChatSession(CommSession):
                 for tool_call in pending_tool_calls:
                     args_dict = dict(tool_call.args) if tool_call.args else {}
                     temp_file_path = None
+                    amend_override_note = None
                     call_id = getattr(tool_call, "call_id", None)
                     logger.info(f"Chat[{req_id}]: tool use requested: {tool_call.name}")
                     if tool_call.name == "apply_patch":
@@ -1237,6 +1445,93 @@ class ChatSession(CommSession):
                                 "tool": tool_call.name,
                                 "command": composed_cmd,
                                 "args": args_dict,
+                                "text": req_msg,
+                            },
+                        )
+                    elif tool_call.name == "propose_commit":
+                        commit_perm = _commit_permission(self.project_root)
+                        if commit_perm == "deny":
+                            turn_state["commit_mode"] = False
+                            turn_state["commit_turn_allowed"] = False
+                            responses.append(
+                                ToolResponse(
+                                    name=tool_call.name,
+                                    response={
+                                        "result": "Commit denied: commits in chat are disabled by project configuration (commit-permission is set to Deny)."
+                                    },
+                                    call_id=call_id,
+                                )
+                            )
+                            continue
+                        if (
+                            commit_perm not in ("allow", "ask")
+                            and not turn_state["commit_turn_allowed"]
+                        ):
+                            responses.append(
+                                ToolResponse(
+                                    name=tool_call.name,
+                                    response={
+                                        "result": "Commit denied: project commit-permission is set to User-Only. Only the user can initiate commits (by pressing 'c' in the chat buffer or using '/commit'). Ask the user to initiate the commit instead."
+                                    },
+                                    call_id=call_id,
+                                )
+                            )
+                            continue
+
+                        subject, subject_err = sanitize_commit_subject(
+                            args_dict.get("subject", "")
+                        )
+                        body = str(args_dict.get("body", "") or "").strip()
+                        amend_arg = bool(args_dict.get("amend", False))
+                        if turn_state["commit_mode"] and "amend" in args_dict:
+                            if amend_arg and not commit_amend:
+                                if commit_regenerate:
+                                    amend_override_note = (
+                                        "Note: Your amend=True argument was overridden because the user "
+                                        "initiated a regenerate (-r) commit; the user's commit flags take precedence."
+                                    )
+                                else:
+                                    amend_override_note = (
+                                        "Note: Your amend=True argument was overridden because the user "
+                                        "initiated a new commit; the user's commit flags take precedence."
+                                    )
+                            elif not amend_arg and commit_amend:
+                                amend_override_note = (
+                                    "Note: Your amend=False argument was overridden because the user "
+                                    "initiated an amend (-a) commit; the user's commit flags take precedence."
+                                )
+
+                        if subject_err:
+                            logger.warning(
+                                f"Tool propose_commit rejected subject: {subject_err}"
+                            )
+                            # The model did attempt the tool: do not fall back to
+                            # parsing its plain text as a commit message.
+                            turn_state["commit_tool_called"] = True
+                            responses.append(
+                                ToolResponse(
+                                    name=tool_call.name,
+                                    response={"result": subject_err},
+                                    call_id=call_id,
+                                )
+                            )
+                            continue
+
+                        turn_state["commit_tool_called"] = True
+                        req_msg = (
+                            "\n[Agent requested tool execution: propose_commit("
+                            f"{json.dumps(subject, ensure_ascii=False)})]\n"
+                        )
+                        self.send_response(
+                            current_req_id,
+                            conn,
+                            result={
+                                "status": "tool_use_requested",
+                                "tool": tool_call.name,
+                                "subject": subject,
+                                "body": body,
+                                "amend": amend_arg,
+                                "user_initiated": turn_state["commit_turn_allowed"],
                                 "text": req_msg,
                             },
                         )
@@ -1486,6 +1781,24 @@ class ChatSession(CommSession):
                                 call_id=call_id,
                             )
                         )
+                    elif tool_call.name == "propose_commit":
+                        commit_tool_resp, _should_retry = (
+                            _format_propose_commit_outcome(
+                                next_params, is_approved, turn_state
+                            )
+                        )
+                        if amend_override_note:
+                            commit_tool_resp = (
+                                f"{commit_tool_resp}\n{amend_override_note}"
+                            )
+
+                        responses.append(
+                            ToolResponse(
+                                name=tool_call.name,
+                                response={"result": commit_tool_resp},
+                                call_id=call_id,
+                            )
+                        )
                     else:
                         if is_approved:
                             result_text = "Tool executed."
@@ -1500,6 +1813,42 @@ class ChatSession(CommSession):
                         )
 
                 return process_prompt_stream(responses, next_req_id)
+
+            if (
+                turn_state["commit_mode"]
+                and turn_state["commit_turn_allowed"]
+                and not turn_state["commit_tool_called"]
+                and _commit_permission(self.project_root) != "deny"
+            ):
+                if turn_state["commit_missing_tool_retries"] < 1:
+                    turn_state["commit_missing_tool_retries"] += 1
+                    retry_msg = (
+                        "Error: You did not call the `propose_commit` tool to submit the commit. "
+                        "Plain-text commit messages are not accepted. "
+                        "Please call the `propose_commit` tool directly with a single-line "
+                        "`subject` and `body`."
+                    )
+                    return process_prompt_stream(retry_msg, current_req_id)
+
+                if commit_regenerate and not commit_amend:
+                    user_err_msg = (
+                        "\n[Error: The model failed to invoke the `propose_commit` tool after retrying. "
+                        "Please prompt with instructions on how to proceed.]\n"
+                    )
+                else:
+                    user_err_msg = (
+                        "\n[Error: The model failed to invoke the `propose_commit` tool after retrying. "
+                        "Pre-commit staging has been reverted. Please prompt with instructions on how to proceed.]\n"
+                    )
+                self.send_response(
+                    current_req_id,
+                    conn,
+                    result={
+                        "status": "chunk",
+                        "text": user_err_msg,
+                        "tool_output": True,
+                    },
+                )
 
             return True
 

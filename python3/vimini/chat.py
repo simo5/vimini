@@ -2,7 +2,7 @@ import vim
 import json
 import subprocess
 import os
-from vimini import util, context
+from vimini import util, context, commit
 from vimini.handler import (
     StreamBufferHandler,
     register_handler,
@@ -10,13 +10,29 @@ from vimini.handler import (
     get_handler,
     T_PREFIX,
 )
-from vimini.common.util import get_project_config
+from vimini.common.util import (
+    get_project_config,
+    get_project_tool_config,
+    validate_tool_call,
+)
+from vimini.common.sanitize import (
+    MAX_COMMIT_SUBJECT_LENGTH,
+    MAX_DISPLAY_LINE_LENGTH,
+    sanitize_commit_subject,
+    sanitize_single_line,
+)
 from vimini.code import _DIFF_SEPARATOR, _process_x_diff_chunks
 
-WAITING_MSG = "Waiting for prompt (p to open prompt buffer)"
+WAITING_MSG = "Waiting for prompt (p: prompt, c: commit)"
 WELCOME_MSG = f"Welcome to Vimini! {WAITING_MSG}"
 HINT_MSG = "Press <Esc><CR> or <C-s> to submit prompt"
+COMMIT_HINT_MSG = (
+    "Commit mode (optional: -a amend, -r regenerate, -n no trailer, or instructions). "
+    "Press <Esc><CR> or <C-s> to submit"
+)
 DENIAL_PREFIX = "Patch denied: "
+COMMIT_DENIAL_PREFIX = "Commit denied: "
+MAX_CHAT_COMMIT_DIFF_CHARS = 32768
 
 Q_prefix = "< "
 A_prefix = "> "
@@ -32,6 +48,31 @@ def _get_a_prefix():
 
 def _to_str(val):
     return util.to_str(val)
+
+
+def _get_repo_path(buffer=None):
+    if buffer is not None:
+        raw = buffer.vars.get("vimini_project_root")
+        if raw:
+            root = _to_str(raw)
+            if root:
+                return root
+    return util.get_git_repo_root()
+
+
+def _get_project_root(buffer=None):
+    return _get_repo_path(buffer) or os.getcwd()
+
+
+def _commit_permission(project_root=None):
+    """Returns normalized commit-permission: 'user-only', 'ask', 'allow', or 'deny'."""
+    perm = get_project_config(
+        "commit-permission", start_dir=project_root, default="User-Only"
+    )
+    perm_val = str(perm).strip().lower() if perm else "user-only"
+    if perm_val in ("allow", "ask", "deny", "user-only"):
+        return perm_val
+    return "user-only"
 
 
 def _get_buffer(buf_num):
@@ -91,7 +132,38 @@ def _prompt_window_exists(req_id=None):
     return False
 
 
-def _open_prompt_window(req_id):
+def _parse_commit_prompt_args(text):
+    """
+    Parses optional leading commit flags (-a amend, -r regenerate, -n no trailer)
+    from commit prompt text. Returns (assistant, regenerate, amend, refinement).
+    Raises ValueError if mutually exclusive flags (-a and -r) are combined.
+    """
+    assistant = True
+    regenerate = False
+    amend = False
+    remaining = (text or "").strip()
+    while remaining:
+        parts = remaining.split(None, 1)
+        token = parts[0]
+        if token in ("-a", "-r", "-n"):
+            if token == "-a":
+                amend = True
+            elif token == "-r":
+                regenerate = True
+            elif token == "-n":
+                assistant = False
+            remaining = parts[1].lstrip() if len(parts) > 1 else ""
+        else:
+            break
+    if amend and regenerate:
+        raise ValueError(
+            "Cannot combine -a (amend) and -r (regenerate); "
+            "-a already regenerates the commit message."
+        )
+    return assistant, regenerate, amend, remaining
+
+
+def _open_prompt_window(req_id, commit_mode=False):
     try:
         chat_buf = _find_chat_buffer(req_id)
         if not chat_buf:
@@ -119,14 +191,17 @@ def _open_prompt_window(req_id):
 
         prompt_buf.vars["vimini_prompt_req_id"] = req_id
         prompt_buf.vars["vimini_submitting"] = False
+        prompt_buf.vars["vimini_is_commit_prompt"] = 1 if commit_mode else 0
 
         if chat_buf:
             chat_buf.vars["vimini_prompt_buf_num"] = prompt_buf_num
 
-        prompt_buf[:] = [HINT_MSG, ""]
+        hint_line = COMMIT_HINT_MSG if commit_mode else HINT_MSG
+        prompt_buf[:] = [hint_line, ""]
 
         util.setup_highlights()
         vim.command("syntax match ViminiPromptHint '^Press .* to submit prompt$'")
+        vim.command("syntax match ViminiPromptHint '^Commit mode .* to submit$'")
 
         # Buffer-local mappings to submit prompt
         vim.command(
@@ -194,6 +269,31 @@ def _open_prompt_from_chat(buf_num=None):
 open_prompt_from_chat = _open_prompt_from_chat
 
 
+def _open_commit_prompt_from_chat(buf_num=None):
+    try:
+        buffer = _get_buffer(buf_num) if buf_num is not None else vim.current.buffer
+        if buffer is None:
+            return
+        is_waiting = bool(buffer.vars.get("vimini_waiting", False))
+        if is_waiting:
+            return
+        req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
+        if not req_id:
+            return
+        project_root = _get_project_root(buffer)
+        perm = _commit_permission(project_root)
+        perm_val = perm.strip().lower() if isinstance(perm, str) else "user-only"
+        if perm_val == "deny":
+            util.display_message(
+                "Chat commits are disabled by project configuration (commit-permission = Deny).",
+                error=True,
+            )
+            return
+        _open_prompt_window(req_id, commit_mode=True)
+    except Exception as e:
+        util.log_info(f"Error in _open_commit_prompt_from_chat: {e}")
+
+
 def _on_chat_buf_enter(buf_num):
     pass
 
@@ -211,6 +311,10 @@ def submit_prompt(prompt_buf_num=None, prompt_text=None):
 
         req_id = _to_str(prompt_buf.vars.get("vimini_prompt_req_id", ""))
         is_denial = bool(prompt_buf.vars.get("vimini_is_denial_prompt", 0))
+        denial_type = _to_str(prompt_buf.vars.get("vimini_denial_type", "patch"))
+        if not denial_type:
+            denial_type = "patch"
+        is_commit = bool(prompt_buf.vars.get("vimini_is_commit_prompt", 0))
         if is_denial:
             prompt_buf.vars["vimini_denial_handled"] = 1
 
@@ -220,7 +324,11 @@ def submit_prompt(prompt_buf_num=None, prompt_text=None):
             prompt = prompt_text.strip()
         else:
             content = "\n".join(prompt_buf[:])
-            lines = [l for l in content.split("\n") if l.strip() != HINT_MSG]
+            lines = [
+                l
+                for l in content.split("\n")
+                if l.strip() not in (HINT_MSG, COMMIT_HINT_MSG)
+            ]
             prompt = "\n".join(lines).strip()
 
         try:
@@ -236,7 +344,10 @@ def submit_prompt(prompt_buf_num=None, prompt_text=None):
 
         if is_denial:
             feedback = prompt
-            if feedback == DENIAL_PREFIX.strip() or not feedback:
+            denial_prefix = (
+                COMMIT_DENIAL_PREFIX if denial_type == "commit" else DENIAL_PREFIX
+            )
+            if feedback == denial_prefix.strip() or not feedback:
                 feedback = None
 
             if feedback:
@@ -269,16 +380,43 @@ def submit_prompt(prompt_buf_num=None, prompt_text=None):
                     _write_to_buffer(chat_buf, lines_to_add)
                     _set_waiting(chat_buf, True)
 
-                util.display_message(
-                    "Patch denied with feedback. Sending to agent...", history=True
-                )
-                send_agent_approval(False, req_id, error=feedback, feedback=feedback)
+                if denial_type == "commit":
+                    util.display_message(
+                        "Commit refused with feedback. Sending to agent...",
+                        history=True,
+                    )
+                    send_agent_approval(
+                        False,
+                        req_id,
+                        error=feedback,
+                        feedback=feedback,
+                        allow_commit_retry=True,
+                    )
+                else:
+                    util.display_message(
+                        "Patch denied with feedback. Sending to agent...", history=True
+                    )
+                    send_agent_approval(
+                        False, req_id, error=feedback, feedback=feedback
+                    )
             else:
-                util.display_message(
-                    "Patch denied without feedback. Canceling operation...",
-                    history=True,
-                )
-                send_agent_approval(False, req_id)
+                if denial_type == "commit":
+                    util.display_message(
+                        "Commit refused without feedback. Canceling operation...",
+                        history=True,
+                    )
+                    send_agent_approval(False, req_id, allow_commit_retry=False)
+                else:
+                    util.display_message(
+                        "Patch denied without feedback. Canceling operation...",
+                        history=True,
+                    )
+                    send_agent_approval(False, req_id)
+            return
+
+        if is_commit:
+            if chat_buf:
+                _send_commit_prompt(prompt, chat_buf)
             return
 
         if not prompt:
@@ -292,12 +430,18 @@ def submit_prompt(prompt_buf_num=None, prompt_text=None):
         util.log_info(f"Error submitting prompt: {e}")
 
 
-def send_agent_approval(approved, req_id, error=None, feedback=None):
+def send_agent_approval(
+    approved, req_id, error=None, feedback=None, result=None, allow_commit_retry=None
+):
     params = {"approved": bool(approved)}
     if error is not None:
         params["error"] = str(error)
     if feedback is not None:
         params["feedback"] = str(feedback)
+    if result is not None:
+        params["result"] = result
+    if allow_commit_retry is not None:
+        params["allow_commit_retry"] = bool(allow_commit_retry)
     req = {"jsonrpc": "2.0", "id": str(req_id), "method": "chat", "params": params}
     util.send_channel_request(req, True)
 
@@ -342,6 +486,9 @@ def _on_chat_buffer_closed(buf_num):
                 pass
 
         if req_id:
+            h = get_handler(req_id)
+            if isinstance(h, ChatChannelHandler):
+                h._revert_pending_commit()
             unregister_handler(req_id)
             send_chat_termination(req_id)
         util.display_message("Chat session has been terminated.", history=True)
@@ -349,11 +496,14 @@ def _on_chat_buffer_closed(buf_num):
         util.log_info(f"Error in _on_chat_buffer_closed: {e}")
 
 
-def _open_denial_prompt_window(req_id):
+def _open_denial_prompt_window(req_id, denial_type="patch"):
     try:
         chat_buf = _find_chat_buffer(req_id)
         if not chat_buf:
-            send_agent_approval(False, req_id)
+            if denial_type == "commit":
+                send_agent_approval(False, req_id, allow_commit_retry=False)
+            else:
+                send_agent_approval(False, req_id)
             return
 
         for b in vim.buffers:
@@ -384,11 +534,13 @@ def _open_denial_prompt_window(req_id):
 
         prompt_buf.vars["vimini_prompt_req_id"] = req_id
         prompt_buf.vars["vimini_is_denial_prompt"] = 1
+        prompt_buf.vars["vimini_denial_type"] = denial_type
         prompt_buf.vars["vimini_denial_handled"] = 0
 
         chat_buf.vars["vimini_prompt_buf_num"] = prompt_buf_num
 
-        prompt_buf[:] = [HINT_MSG, DENIAL_PREFIX]
+        prefix = COMMIT_DENIAL_PREFIX if denial_type == "commit" else DENIAL_PREFIX
+        prompt_buf[:] = [HINT_MSG, prefix]
 
         util.setup_highlights()
         vim.command("syntax match ViminiPromptHint '^Press .* to submit prompt$'")
@@ -419,31 +571,86 @@ def _open_denial_prompt_window(req_id):
         )
         vim.command("autocmd BufEnter <buffer> startinsert!")
 
-        vim.current.window.cursor = (2, len(DENIAL_PREFIX))
+        vim.current.window.cursor = (2, len(prefix))
         vim.command("startinsert!")
-        util.display_message(
-            "Enter feedback for denying the patch, or submit empty/close to cancel without feedback.",
-            history=True,
-        )
+        if denial_type == "commit":
+            util.display_message(
+                "Enter feedback for refusing the commit, or submit empty/close to cancel without feedback.",
+                history=True,
+            )
+        else:
+            util.display_message(
+                "Enter feedback for denying the patch, or submit empty/close to cancel without feedback.",
+                history=True,
+            )
     except Exception as e:
         util.log_info(f"Error opening denial prompt window: {e}")
-        send_agent_approval(False, req_id)
+        if denial_type == "commit":
+            send_agent_approval(False, req_id, allow_commit_retry=False)
+        else:
+            send_agent_approval(False, req_id)
+
+
+def _open_commit_denial_prompt_window(req_id):
+    _open_denial_prompt_window(req_id, denial_type="commit")
+
+
+def handle_chat_commit_accepted(
+    req_id, summary="", committed_files=None, excluded_files=None, commit_message=""
+):
+    chat_buf = _find_chat_buffer(req_id)
+    if chat_buf:
+        lines = [f"\n[Commit successful: {summary}]"]
+        if excluded_files:
+            lines.append(
+                f"\n[Excluded files left unstaged: {', '.join(excluded_files)}]"
+            )
+        _write_to_buffer(chat_buf, "".join(lines), append_to_last=True)
+    send_agent_approval(
+        True,
+        req_id,
+        result={
+            "summary": summary,
+            "committed_files": list(committed_files or []),
+            "excluded_files": list(excluded_files or []),
+            "commit_message": commit_message,
+        },
+    )
+
+
+def handle_chat_commit_error(req_id, error_message):
+    chat_buf = _find_chat_buffer(req_id)
+    if chat_buf:
+        _write_to_buffer(
+            chat_buf, f"\n[Commit failed: {error_message}]", append_to_last=True
+        )
+    send_agent_approval(False, req_id, error=error_message)
 
 
 def _on_denial_prompt_closed(prompt_buf_num, req_id):
     try:
         buf = _get_buffer(int(prompt_buf_num))
         handled = 0
+        denial_type = "patch"
         if buf is not None:
             handled = int(buf.vars.get("vimini_denial_handled", 0))
+            denial_type = (
+                _to_str(buf.vars.get("vimini_denial_type", "patch")) or "patch"
+            )
         if handled:
             return
         if buf is not None:
             buf.vars["vimini_denial_handled"] = 1
-        util.display_message(
-            "Patch denied without feedback. Canceling operation...", history=True
-        )
-        send_agent_approval(False, str(req_id))
+        if denial_type == "commit":
+            util.display_message(
+                "Commit refused without feedback. Canceling operation...", history=True
+            )
+            send_agent_approval(False, str(req_id), allow_commit_retry=False)
+        else:
+            util.display_message(
+                "Patch denied without feedback. Canceling operation...", history=True
+            )
+            send_agent_approval(False, str(req_id))
     except Exception as e:
         util.log_info(f"Error in _on_denial_prompt_closed: {e}")
 
@@ -613,14 +820,35 @@ def _request_tool_permission(req_id, tool, cmd=None):
         tool_label = "Build"
     elif tool == "fix_format":
         tool_label = "Format"
+    elif tool == "propose_commit":
+        tool_label = "Commit"
     else:
         tool_label = "Test"
-    popup_content = [f"Execute {tool_label} Command?", ""]
-    if cmd:
-        popup_content.append(f"Command: {cmd}")
+
+    if tool == "propose_commit":
+        # The subject comes from the model: flatten it so it cannot inject
+        # extra popup lines, and cap its length like the commit buffer does.
+        cmd = sanitize_single_line(cmd, max_length=MAX_COMMIT_SUBJECT_LENGTH)
+        popup_content = ["Propose Git Commit?", ""]
+        if cmd:
+            popup_content.append(f"Subject: {cmd}")
+        popup_content.extend(
+            [
+                "",
+                "---",
+                "Allow agent to format, stage changes, and open commit buffer? [y/n]",
+            ]
+        )
     else:
-        popup_content.append(f"Tool: {tool}")
-    popup_content.extend(["", "---", "Allow execution? [y/n]"])
+        # Commands come from the model as well; flatten them to one line before
+        # embedding them in the popup.
+        cmd = sanitize_single_line(cmd, max_length=MAX_DISPLAY_LINE_LENGTH)
+        popup_content = [f"Execute {tool_label} Command?", ""]
+        if cmd:
+            popup_content.append(f"Command: {cmd}")
+        else:
+            popup_content.append(f"Tool: {tool}")
+        popup_content.extend(["", "---", "Allow execution? [y/n]"])
 
     popup_options = {
         "title": f" Confirm {tool_label} Execution ",
@@ -675,6 +903,14 @@ class ChatChannelHandler(StreamBufferHandler):
     def __init__(self, req_id, buffer=None):
         super().__init__(req_id, buffer=buffer, name_hint="Vimini Chat")
         self.reset_turn_state()
+        self.pending_commit_ctx = None
+        self.last_commit_options = None
+
+    def _revert_pending_commit(self):
+        if self.pending_commit_ctx is not None:
+            commit.revert_commit_prep(self.pending_commit_ctx)
+            self.pending_commit_ctx = None
+        self.last_commit_options = None
 
     def reset_turn_state(self):
         super().reset_turn_state()
@@ -734,6 +970,128 @@ class ChatChannelHandler(StreamBufferHandler):
         else:
             _write_to_buffer(buffer, text, append_to_last=True)
 
+    def _handle_propose_commit(self, result, buffer):
+        # Defense in depth: the subject is written into the commit buffer and
+        # into popup content, so re-sanitize it even though the agent already
+        # validated it.
+        subject, subject_err = sanitize_commit_subject(result.get("subject", ""))
+        body = result.get("body", "")
+        amend_arg = bool(result.get("amend", False))
+        user_initiated = bool(result.get("user_initiated", False))
+
+        commit_ctx = None
+        if subject_err:
+            util.log_info(f"Rejected unsafe commit subject: {subject_err}")
+            # Do not leave a prepared (staged) commit dangling when refusing.
+            self._revert_pending_commit()
+            send_agent_approval(False, self.req_id, error=subject_err)
+            return
+
+        if self.pending_commit_ctx is not None:
+            commit_ctx = self.pending_commit_ctx
+            self.pending_commit_ctx = None
+        else:
+            repo_path = _get_repo_path(buffer)
+            project_root = repo_path or os.getcwd()
+            perm = _commit_permission(project_root)
+            perm_val = perm.strip().lower() if isinstance(perm, str) else "user-only"
+            if perm_val == "deny":
+                send_agent_approval(
+                    False,
+                    self.req_id,
+                    error="Commit denied by project configuration (commit-permission = Deny).",
+                )
+                return
+            if not user_initiated:
+                if perm_val not in ("ask", "allow"):
+                    send_agent_approval(
+                        False,
+                        self.req_id,
+                        error="Commit denied: project commit-permission is User-Only.",
+                    )
+                    return
+                if perm_val == "ask":
+                    if not _request_tool_permission(
+                        self.req_id, "propose_commit", subject
+                    ):
+                        send_agent_approval(
+                            False,
+                            self.req_id,
+                            error="Commit request was refused by the user.",
+                        )
+                        return
+
+            if not repo_path:
+                send_agent_approval(
+                    False, self.req_id, error="Not inside a git repository."
+                )
+                return
+
+            if user_initiated and self.last_commit_options:
+                amend = bool(self.last_commit_options.get("amend", False))
+                regenerate = bool(self.last_commit_options.get("regenerate", False))
+                assistant = bool(self.last_commit_options.get("assistant", True))
+            else:
+                amend = amend_arg
+                regenerate = False
+                assistant = True
+
+            run_format = True
+            if not user_initiated and perm_val == "allow" and not regenerate:
+                format_config = get_project_tool_config(
+                    "format", start_dir=project_root
+                )
+                if format_config:
+                    format_perm = get_project_config(
+                        "format-permission", start_dir=project_root, default="Allow"
+                    )
+                    format_perm_val = (
+                        format_perm.strip().lower()
+                        if isinstance(format_perm, str)
+                        else "ask"
+                    )
+                    if format_perm_val == "deny":
+                        run_format = False
+                    elif format_perm_val != "allow":
+                        is_valid, cmd_or_err = validate_tool_call(
+                            "format", {}, format_config
+                        )
+                        if is_valid and not _request_tool_permission(
+                            self.req_id, "fix_format", cmd_or_err
+                        ):
+                            run_format = False
+
+            prep_kwargs = {"amend": amend, "regenerate": regenerate}
+            if not run_format:
+                prep_kwargs["run_format"] = False
+            commit_ctx, err_msg = commit.prepare_commit(repo_path, **prep_kwargs)
+            if not commit_ctx:
+                send_agent_approval(
+                    False, self.req_id, error=err_msg or "No changes to commit."
+                )
+                return
+            commit_ctx["assistant"] = assistant
+
+        try:
+            commit.open_commit_buffer(
+                subject=subject,
+                body=body,
+                repo_path=commit_ctx.get("repo_path", ""),
+                diff_stat_output=commit_ctx.get("diff_stat_output", ""),
+                commit_files=commit_ctx.get("commit_files", []),
+                regenerate=bool(commit_ctx.get("regenerate", False)),
+                amend=bool(commit_ctx.get("amend", False)),
+                orig_head=commit_ctx.get("orig_head", ""),
+                assistant=bool(commit_ctx.get("assistant", True)),
+                chat_req_id=self.req_id,
+            )
+        except Exception as e:
+            commit.revert_commit_prep(commit_ctx)
+            util.display_message(f"Error opening commit buffer: {e}", error=True)
+            send_agent_approval(
+                False, self.req_id, error=f"Error opening commit buffer: {e}"
+            )
+
     def handle_response(self, result):
         if not isinstance(result, dict):
             return
@@ -777,13 +1135,25 @@ class ChatChannelHandler(StreamBufferHandler):
             temp_file = result.get("temp_file")
 
             if tool == "apply_patch":
-                file_path = result.get("file_path")
+                file_path = sanitize_single_line(
+                    result.get("file_path"), max_length=MAX_DISPLAY_LINE_LENGTH
+                )
                 target_str = f" for {file_path}" if file_path else f"({temp_file})"
                 req_line = f"\nAgent Requested: apply_patch{target_str}"
             elif tool in ("build_code", "test_code", "fix_format"):
-                cmd = result.get("command")
+                # Commands are model-influenced; keep them on one line.
+                cmd = sanitize_single_line(
+                    result.get("command"), max_length=MAX_DISPLAY_LINE_LENGTH
+                )
                 cmd_str = f": {cmd}" if cmd else ""
                 req_line = f"\nAgent Requested: {tool}{cmd_str}"
+            elif tool == "propose_commit":
+                # Re-sanitize on the client side as well: the subject is
+                # interpolated into a buffer line and must never add lines.
+                subject, _subject_err = sanitize_commit_subject(
+                    result.get("subject", "")
+                )
+                req_line = f'\nAgent Requested: propose_commit("{subject}")'
             else:
                 args = result.get("args", {})
                 if isinstance(args, dict):
@@ -805,6 +1175,8 @@ class ChatChannelHandler(StreamBufferHandler):
                 send_agent_approval(True, self.req_id)
             elif tool == "apply_patch":
                 _open_patch_buffer(temp_file, self.req_id)
+            elif tool == "propose_commit":
+                self._handle_propose_commit(result, buffer)
             elif tool in ("build_code", "test_code", "fix_format"):
                 if tool == "build_code":
                     tool_label = "build"
@@ -813,11 +1185,7 @@ class ChatChannelHandler(StreamBufferHandler):
                 else:
                     tool_label = "test"
                 cmd = result.get("command")
-                project_root = (
-                    (buffer.vars.get("vimini_project_root") if buffer else None)
-                    or util.get_git_repo_root()
-                    or os.getcwd()
-                )
+                project_root = _get_project_root(buffer)
                 perm = get_project_config(
                     f"{tool_label}-permission",
                     start_dir=project_root,
@@ -836,6 +1204,7 @@ class ChatChannelHandler(StreamBufferHandler):
                 send_agent_approval(False, self.req_id)
 
         elif status in ("done", "ok"):
+            self._revert_pending_commit()
             _set_waiting(buffer, False)
             text = result.get("text", "")
             if text:
@@ -846,12 +1215,14 @@ class ChatChannelHandler(StreamBufferHandler):
             _write_to_buffer(buffer, ["", WAITING_MSG])
 
         elif status == "terminated":
+            self._revert_pending_commit()
             _set_waiting(buffer, False)
             self.reset_turn_state()
             self._clear_pending_a_prefix(buffer)
             self.finished = True
 
         elif status == "error":
+            self._revert_pending_commit()
             _set_waiting(buffer, False)
             self.reset_turn_state()
             self._clear_pending_a_prefix(buffer)
@@ -874,12 +1245,141 @@ class ChatChannelHandler(StreamBufferHandler):
         self.handle_response({"status": "error", "error": err_msg})
 
 
+def _send_commit_prompt(raw_prompt, buffer):
+    repo_path = _get_repo_path(buffer)
+    project_root = repo_path or os.getcwd()
+    if not repo_path:
+        return
+
+    perm = _commit_permission(project_root)
+    perm_val = perm.strip().lower() if isinstance(perm, str) else "user-only"
+    if perm_val == "deny":
+        util.display_message(
+            "Chat commits are disabled by project configuration (commit-permission = Deny).",
+            error=True,
+        )
+        return
+
+    try:
+        assistant, regenerate, amend, refinement = _parse_commit_prompt_args(raw_prompt)
+    except ValueError as e:
+        util.display_message(str(e), error=True)
+        return
+    commit_ctx, _err = commit.prepare_commit(
+        repo_path, amend=amend, regenerate=regenerate
+    )
+    if not commit_ctx:
+        return
+    commit_ctx["assistant"] = assistant
+
+    if len(buffer) > 0 and (
+        buffer[-1] in (WAITING_MSG, WELCOME_MSG) or "Waiting for prompt" in buffer[-1]
+    ):
+        buffer.options["modifiable"] = 1
+        try:
+            if len(buffer) == 1:
+                buffer[:] = []
+            else:
+                del buffer[-1]
+        finally:
+            buffer.options["modifiable"] = 0
+
+    req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
+    h = get_handler(req_id)
+    if isinstance(h, ChatChannelHandler):
+        h.reset_turn_state()
+        h.pending_commit_ctx = commit_ctx
+        h.last_commit_options = {
+            "amend": amend,
+            "regenerate": regenerate,
+            "assistant": assistant,
+        }
+
+    flags = []
+    if amend:
+        flags.append("-a")
+    elif regenerate:
+        flags.append("-r")
+    if not assistant:
+        flags.append("-n")
+    tag = f"[Commit {' '.join(flags)}]" if flags else "[Commit]"
+    display_prompt = f"{tag} {refinement}".strip() if refinement else tag
+
+    last_line = buffer[-1] if len(buffer) > 0 else ""
+    lines_to_add = []
+    if last_line != "":
+        lines_to_add.append("")
+    for pl in display_prompt.split("\n"):
+        lines_to_add.append(f"{Q_prefix}{pl}")
+    lines_to_add.append("---")
+    lines_to_add.append(_get_a_prefix())
+
+    _write_to_buffer(buffer, lines_to_add)
+    _set_waiting(buffer, True)
+
+    diff_to_process = commit_ctx.get("diff_to_process", "")
+    diff_omitted = len(diff_to_process) > MAX_CHAT_COMMIT_DIFF_CHARS
+    staged_diff = "" if diff_omitted else diff_to_process
+
+    verbose = False
+    try:
+        verbose = vim.eval("get(g:, 'vimini_thinking', 'on')") == "on"
+    except Exception:
+        verbose = True
+
+    req = {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "chat",
+        "params": {
+            "verbose": verbose,
+            "prompt": refinement,
+            "project_root": project_root,
+            "commit_mode": True,
+            "commit_amend": amend,
+            "commit_regenerate": regenerate,
+            "commit_diff": staged_diff,
+            "commit_diff_stat": commit_ctx.get("diff_stat_output", ""),
+            "commit_files": commit_ctx.get("commit_files", []),
+            "commit_diff_omitted": diff_omitted,
+        },
+    }
+
+    if not util.send_channel_request(req, False):
+        if isinstance(h, ChatChannelHandler):
+            h._revert_pending_commit()
+        else:
+            commit.revert_commit_prep(commit_ctx)
+        _set_waiting(buffer, False)
+        _write_to_buffer(
+            buffer,
+            [
+                "",
+                "Error: Agent channel is not open",
+                "Please prompt again to retry later.",
+                "",
+                WAITING_MSG,
+            ],
+        )
+    else:
+        util.display_message("Commit request sent and waiting for chat response")
+
+
 def _send_prompt(prompt, buffer):
     if prompt.startswith(":"):
         try:
             vim.command(prompt[1:])
         except Exception as e:
             util.display_message(f"Error: {e}", error=True)
+        return
+
+    if (
+        prompt == "/commit"
+        or prompt.startswith("/commit ")
+        or prompt.startswith("/commit\n")
+    ):
+        commit_args = prompt[len("/commit") :].strip()
+        _send_commit_prompt(commit_args, buffer)
         return
 
     if len(buffer) > 0 and (
@@ -914,7 +1414,7 @@ def _send_prompt(prompt, buffer):
 
     _set_waiting(buffer, True)
 
-    project_root = util.get_git_repo_root() or os.getcwd()
+    project_root = _get_project_root(buffer)
     verbose = False
     try:
         verbose = vim.eval("get(g:, 'vimini_thinking', 'on')") == "on"
@@ -975,7 +1475,12 @@ def chat():
     vim.command(
         f"nnoremap <buffer><silent> p :py3 from vimini.chat import _open_prompt_from_chat; _open_prompt_from_chat({buf_num})<CR>"
     )
+    vim.command(
+        f"nnoremap <buffer><silent> c :py3 from vimini.chat import _open_commit_prompt_from_chat; _open_commit_prompt_from_chat({buf_num})<CR>"
+    )
 
+    project_root = util.get_git_repo_root() or os.getcwd()
+    buffer.vars["vimini_project_root"] = project_root
     buffer.vars["vimini_job_id"] = req_id
     _set_waiting(buffer, False)
 

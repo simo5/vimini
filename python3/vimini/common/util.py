@@ -83,6 +83,13 @@ PROJECT_CONFIG_SCHEMA = {
         "default": "Assisted-by: {model}",
         "type": "string",
     },
+    "commit-permission": {
+        "label": "Commit Permission",
+        "description": "Permission for chat commits (User-Only, Ask, Allow, or Deny)",
+        "default": "User-Only",
+        "type": "choice",
+        "choices": ["User-Only", "Ask", "Allow", "Deny"],
+    },
 }
 
 
@@ -143,6 +150,20 @@ def get_project_data_file_path(project_name=None, start_dir=None):
     if not project_name or project_name == "temp":
         return None
     return os.path.join(PROJECTS_DIR, project_name)
+
+
+def get_commit_permission(start_dir=None):
+    """
+    Returns normalized commit-permission: 'user-only', 'ask', 'allow', or 'deny'.
+    Defaults safely to 'user-only' if unset or invalid (fail-closed).
+    """
+    val = get_project_config(
+        "commit-permission", start_dir=start_dir, default="User-Only"
+    )
+    val_str = str(val).strip().lower() if val else "user-only"
+    if val_str in ("allow", "ask", "deny", "user-only"):
+        return val_str
+    return "user-only"
 
 
 def create_default_project_data():
@@ -275,6 +296,13 @@ def get_project_config(key, project_name=None, start_dir=None, default=None):
             if isinstance(val, str):
                 return val.strip().lower() in ("true", "1", "yes", "on")
             return bool(val)
+        if schema_type == "choice" and val is not None:
+            choices = schema_info.get("choices", [])
+            choice_map = {str(c).strip().lower(): c for c in choices}
+            cleaned = str(val).strip().lower()
+            if cleaned in choice_map:
+                return choice_map[cleaned]
+            return schema_info.get("default", default)
         if schema_type == "integer" and val is not None:
             if isinstance(val, bool):
                 return schema_info.get("default", default)
