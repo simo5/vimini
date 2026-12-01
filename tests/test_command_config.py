@@ -565,3 +565,16 @@ def test_commit_trailer_config_schema_and_defaults():
 
     default_data = create_default_project_data()
     assert default_data["configuration"]["commit-trailer"] == "Assisted-by: {model}"
+
+
+def test_commit_permission_config_schema_and_defaults():
+    from vimini.common.util import PROJECT_CONFIG_SCHEMA, create_default_project_data
+
+    assert "commit-permission" in PROJECT_CONFIG_SCHEMA
+    schema = PROJECT_CONFIG_SCHEMA["commit-permission"]
+    assert schema["type"] == "choice"
+    assert schema["default"] == "User-Only"
+    assert schema["choices"] == ["User-Only", "Ask", "Allow", "Deny"]
+
+    default_data = create_default_project_data()
+    assert default_data["configuration"]["commit-permission"] == "User-Only"

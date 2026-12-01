@@ -8,6 +8,7 @@ import tempfile
 from vimini import util
 from vimini.util import get_model_name
 from vimini.handler import BaseChannelHandler, register_handler, unregister_handler
+from vimini.common.sanitize import MAX_COMMIT_SUBJECT_LENGTH, sanitize_single_line
 
 # In-memory store for commit files keyed by temporary commit filename
 _commit_files_by_file = {}
@@ -152,6 +153,22 @@ def _revert_amend(repo_path, orig_head):
     subprocess.run(reset_cmd, capture_output=True, check=False)
 
 
+def revert_commit_prep(commit_ctx):
+    """Reverts pre-commit staging or amend based on a commit context dict."""
+    if not isinstance(commit_ctx, dict):
+        return
+    repo_path = commit_ctx.get("repo_path") or ""
+    amend = bool(commit_ctx.get("amend", False))
+    regenerate = bool(commit_ctx.get("regenerate", False))
+    orig_head = commit_ctx.get("orig_head") or ""
+    if not repo_path:
+        return
+    if amend and orig_head:
+        _revert_amend(repo_path, orig_head)
+    elif not regenerate:
+        _revert_staged(repo_path)
+
+
 def _clean_rename_path(p):
     p = p.strip().strip('"').strip("'")
     cleaned = os.path.normpath(p).replace("\\", "/").lstrip("/")
@@ -240,7 +257,7 @@ def _get_commit_files_for_buffer():
     except Exception:
         pass
     try:
-        tmp_filename = vim.eval("get(b:, 'vimini_commit_tmp_file', '')")
+        tmp_filename = util.to_str(vim.eval("get(b:, 'vimini_commit_tmp_file', '')"))
         return _commit_files_by_file.get(tmp_filename, [])
     except Exception:
         pass
@@ -256,7 +273,7 @@ def _get_amend_files_for_buffer():
     except Exception:
         pass
     try:
-        tmp_filename = vim.eval("get(b:, 'vimini_commit_tmp_file', '')")
+        tmp_filename = util.to_str(vim.eval("get(b:, 'vimini_commit_tmp_file', '')"))
         meta = _commit_meta_by_file.get(tmp_filename, {})
         if "amend_files" in meta:
             return set(meta["amend_files"])
@@ -275,7 +292,9 @@ def _is_pure_regenerate_buffer():
         if regen and not amend:
             return True
         if regen == 0 and amend == 0:
-            tmp_filename = vim.eval("get(b:, 'vimini_commit_tmp_file', '')")
+            tmp_filename = util.to_str(
+                vim.eval("get(b:, 'vimini_commit_tmp_file', '')")
+            )
             meta = _commit_meta_by_file.get(tmp_filename, {})
             if meta.get("regenerate") and not meta.get("amend"):
                 return True
@@ -420,17 +439,22 @@ def format_commit_trailer(repo_path=None, model_name=None):
     return formatted.strip()
 
 
-def handle_commit_response(req_id, result):
-    text = result.get("text", "")
-    repo_path = result.get("repo_path", "")
-    diff_stat_output = result.get("diff_stat_output", "")
-    commit_files = result.get("commit_files") or []
-    regenerate = bool(result.get("regenerate", False))
-    amend = bool(result.get("amend", False))
-    orig_head = result.get("orig_head") or ""
-    assistant = bool(result.get("assistant", True))
+def wrap_commit_body(raw_body):
+    """Wraps commit message body lines to 78 characters while preserving blank lines."""
+    if not raw_body:
+        return ""
+    wrapped_lines = []
+    for line in str(raw_body).split("\n"):
+        if not line.strip():
+            wrapped_lines.append("")
+        else:
+            wrapped_lines.extend(textwrap.wrap(line, width=78))
+    return "\n".join(wrapped_lines)
 
-    response_text = text.strip()
+
+def parse_commit_message(text):
+    """Parses raw LLM commit output into (subject, wrapped_body)."""
+    response_text = (text or "").strip()
     if "---" in response_text:
         parts = response_text.split("---", 1)
         subject = parts[0].strip()
@@ -440,15 +464,80 @@ def handle_commit_response(req_id, result):
         subject = lines[0].strip()
         raw_body = "\n".join(lines[1:]).strip()
 
-    body = ""
-    if raw_body:
-        wrapped_lines = []
-        for line in raw_body.split("\n"):
-            if not line.strip():
-                wrapped_lines.append("")
-            else:
-                wrapped_lines.extend(textwrap.wrap(line, width=78))
-        body = "\n".join(wrapped_lines)
+    body = wrap_commit_body(raw_body)
+    return subject, body
+
+
+def _notify_chat_commit_accepted(
+    chat_req_id, summary, committed_files, excluded_files, commit_message
+):
+    if not chat_req_id:
+        return
+    try:
+        from vimini.chat import handle_chat_commit_accepted
+
+        handle_chat_commit_accepted(
+            chat_req_id,
+            summary=summary,
+            committed_files=committed_files,
+            excluded_files=excluded_files,
+            commit_message=commit_message,
+        )
+    except Exception as e:
+        util.log_info(f"Error notifying chat of accepted commit: {e}")
+
+
+def _notify_chat_commit_refused(chat_req_id):
+    if not chat_req_id:
+        return
+    try:
+        safe_req_id = str(chat_req_id).replace("\\", "\\\\").replace('"', '\\"')
+        vim.command(
+            f"call timer_start(0, {{-> execute('py3 from vimini.chat import _open_commit_denial_prompt_window; _open_commit_denial_prompt_window(\"{safe_req_id}\")')}})"
+        )
+    except Exception as e:
+        util.log_info(f"Error scheduling commit denial prompt: {e}")
+        _notify_chat_commit_error(chat_req_id, "Commit cancelled by user.")
+
+
+def _notify_chat_commit_error(chat_req_id, error_message):
+    if not chat_req_id:
+        return
+    try:
+        from vimini.chat import handle_chat_commit_error
+
+        handle_chat_commit_error(chat_req_id, error_message)
+    except Exception as e:
+        util.log_info(f"Error notifying chat of commit error: {e}")
+
+
+def open_commit_buffer(
+    subject,
+    body="",
+    repo_path="",
+    diff_stat_output="",
+    commit_files=None,
+    regenerate=False,
+    amend=False,
+    orig_head="",
+    assistant=True,
+    chat_req_id="",
+    raw_response_text=None,
+):
+    """
+    Opens an interactive gitcommit buffer with the proposed commit message,
+    optional trailer, and diff stat with <Space> file toggling.
+    """
+    commit_files = list(commit_files or [])
+    # The subject becomes the first line of the commit buffer, so it must be a
+    # single safe line: a newline here would inject fake message content.
+    subject = sanitize_single_line(subject, max_length=MAX_COMMIT_SUBJECT_LENGTH)
+    wrapped_body = wrap_commit_body(body) if body else ""
+    check_text = (
+        raw_response_text
+        if raw_response_text is not None
+        else f"{subject}\n\n{wrapped_body}".strip()
+    )
 
     if not subject:
         msg = "Failed to generate a commit message."
@@ -459,7 +548,8 @@ def handle_commit_response(req_id, result):
             msg += " Reverting `git add`."
             _revert_staged(repo_path)
         util.display_message(msg, error=True)
-        return
+        _notify_chat_commit_error(chat_req_id, msg)
+        return None
 
     with tempfile.NamedTemporaryFile(
         mode="w+", delete=False, encoding="utf-8", suffix=".gitcommit"
@@ -472,17 +562,18 @@ def handle_commit_response(req_id, result):
     vim.command("setlocal bufhidden=wipe")
 
     buffer_content = [subject, ""]
-    if body:
-        buffer_content.extend(body.split("\n"))
+    if wrapped_body:
+        buffer_content.extend(wrapped_body.split("\n"))
 
     if assistant:
         trailer = format_commit_trailer(repo_path)
-        if trailer and trailer not in response_text:
+        if trailer and trailer not in check_text:
             if buffer_content[-1] != "":
                 buffer_content.append("")
             buffer_content.append(trailer)
 
     rename_pairs = []
+    files_to_amend = []
     if diff_stat_output or commit_files:
         stat_header = "# --- Diff stat ---"
         if buffer_content[-1] != "":
@@ -563,6 +654,7 @@ def handle_commit_response(req_id, result):
     safe_tmp = tmp_filename.replace("'", "''")
     safe_repo = repo_path.replace("'", "''")
     safe_orig_head = orig_head.replace("'", "''")
+    safe_chat_req_id = str(chat_req_id or "").replace("'", "''")
     safe_files = json.dumps(commit_files).replace("'", "''")
     safe_renames = json.dumps(rename_pairs).replace("'", "''")
     safe_amend_files = json.dumps(files_to_amend).replace("'", "''")
@@ -572,6 +664,7 @@ def handle_commit_response(req_id, result):
     vim.command(f"let b:vimini_commit_amend = {1 if amend else 0}")
     vim.command(f"let b:vimini_commit_orig_head = '{safe_orig_head}'")
     vim.command(f"let b:vimini_commit_assistant = {1 if assistant else 0}")
+    vim.command(f"let b:vimini_commit_chat_req_id = '{safe_chat_req_id}'")
     vim.command(f"let b:vimini_commit_files = '{safe_files}'")
     vim.command(f"let b:vimini_commit_renames = '{safe_renames}'")
     vim.command(f"let b:vimini_commit_amend_files = '{safe_amend_files}'")
@@ -585,6 +678,7 @@ def handle_commit_response(req_id, result):
         "repo_path": repo_path,
         "renames": rename_pairs,
         "amend_files": list(files_to_amend),
+        "chat_req_id": str(chat_req_id or ""),
     }
 
     vim.command("nnoremap <buffer> <silent> <Space> :call ViminiCommitToggleFile()<CR>")
@@ -602,32 +696,59 @@ def handle_commit_response(req_id, result):
         history=True,
     )
     vim.command("redraw!")
+    return tmp_filename
 
 
-def commit(assistant=True, regenerate=False, amend=False, refinement=None):
-    """
-    Generates a commit message. By default, it stages all changes and creates
-    a new commit. If `regenerate` is True, it regenerates the message for the
-    HEAD commit and amends it. If `amend` is True, it stages changes, amends them
-    into HEAD, and regenerates the message based on the new combined diff.
-    Offloads commit message generation to the agent server.
-    """
-    util.log_info(
-        f"commit(assistant={assistant}, regenerate={regenerate}, amend={amend}, refinement='{refinement}')"
+def handle_commit_response(req_id, result):
+    text = result.get("text", "")
+    repo_path = result.get("repo_path", "")
+    diff_stat_output = result.get("diff_stat_output", "")
+    commit_files = result.get("commit_files") or []
+    regenerate = bool(result.get("regenerate", False))
+    amend = bool(result.get("amend", False))
+    orig_head = result.get("orig_head") or ""
+    assistant = bool(result.get("assistant", True))
+    chat_req_id = result.get("chat_req_id") or ""
+
+    subject, body = parse_commit_message(text)
+    open_commit_buffer(
+        subject=subject,
+        body=body,
+        repo_path=repo_path,
+        diff_stat_output=diff_stat_output,
+        commit_files=commit_files,
+        regenerate=regenerate,
+        amend=amend,
+        orig_head=orig_head,
+        assistant=assistant,
+        chat_req_id=chat_req_id,
+        raw_response_text=(text or "").strip(),
     )
+
+
+def prepare_commit(repo_path, amend=False, regenerate=False, run_format=True):
+    """
+    Performs the pre-commit phase: runs the configured format command, stages changes
+    (or prepares an amend/regenerate), and collects the diff, diffstat, and file list.
+    Returns (commit_ctx, error_message). On failure or when there are no changes,
+    commit_ctx is None and error_message describes the reason.
+    """
+    diff_to_process = ""
+    diff_stat_output = ""
+    files_to_commit = []
+    orig_head = ""
+    if amend and regenerate:
+        err = (
+            "Cannot combine -a (amend) and -r (regenerate); "
+            "-a already regenerates the commit message."
+        )
+        util.display_message(err, error=True)
+        return None, err
+
     try:
-        repo_path = util.get_git_repo_root()
-        if not repo_path:
-            return  # Error handled by helper
-
-        diff_to_process = ""
-        diff_stat_output = ""
-        files_to_commit = []
-        orig_head = ""
-
-        if not regenerate:
+        if run_format and not regenerate:
             if not _run_format_command(repo_path):
-                return
+                return None, "Format command failed."
 
         if amend:
             head_res = subprocess.run(
@@ -639,12 +760,13 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
                 check=False,
             )
             if head_res.returncode != 0:
-                util.display_message("Git error: failed to resolve HEAD.", error=True)
-                return
+                err = "Git error: failed to resolve HEAD."
+                util.display_message(err, error=True)
+                return None, err
             orig_head = head_res.stdout.strip()
 
             if not _stage_changes(repo_path, "Staging changes for amend..."):
-                return
+                return None, "Failed to stage changes for amend."
 
             # Amend the code first
             amend_code_cmd = ["git", "-C", repo_path, "commit", "--amend", "--no-edit"]
@@ -662,8 +784,9 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
                     amend_code_result.stderr or amend_code_result.stdout
                 ).strip()
                 _revert_staged(repo_path)
-                util.display_message(f"Git amend failed: {error_message}", error=True)
-                return
+                err = f"Git amend failed: {error_message}"
+                util.display_message(err, error=True)
+                return None, err
 
             # Now regenerate commit message based on the new code
             regenerate = True
@@ -684,8 +807,9 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
                 error_message = (diff_result.stderr or "git show HEAD failed.").strip()
                 if amend and orig_head:
                     _revert_amend(repo_path, orig_head)
-                util.display_message(f"Git error: {error_message}", error=True)
-                return
+                err = f"Git error: {error_message}"
+                util.display_message(err, error=True)
+                return None, err
             diff_to_process = diff_result.stdout.strip()
 
             stat_cmd = [
@@ -736,7 +860,7 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
                 files_to_commit = [f for f in files_result.stdout.split("\0") if f]
         else:
             if not _stage_changes(repo_path, "Staging changes..."):
-                return
+                return None, "Failed to stage changes."
 
             util.display_message("")
 
@@ -752,10 +876,10 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
 
             if staged_diff_result.returncode != 0:
                 error_message = staged_diff_result.stderr.strip()
-                util.display_message(
-                    f"Git error getting staged diff: {error_message}", error=True
-                )
-                return
+                _revert_staged(repo_path)
+                err = f"Git error getting staged diff: {error_message}"
+                util.display_message(err, error=True)
+                return None, err
 
             diff_to_process = staged_diff_result.stdout.strip()
 
@@ -814,8 +938,65 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
                 else "No changes to commit."
             )
             util.display_message(message, history=True)
-            return
+            return None, message
 
+        return (
+            {
+                "repo_path": repo_path,
+                "diff_to_process": diff_to_process,
+                "diff_stat_output": diff_stat_output,
+                "commit_files": files_to_commit,
+                "regenerate": regenerate,
+                "amend": amend,
+                "orig_head": orig_head,
+            },
+            None,
+        )
+    except FileNotFoundError:
+        if amend and orig_head:
+            _revert_amend(repo_path, orig_head)
+        elif repo_path and not regenerate:
+            _revert_staged(repo_path)
+        err = "Error: `git` command not found. Is it in your PATH?"
+        util.display_message(err, error=True)
+        return None, err
+    except Exception as e:
+        if amend and orig_head:
+            _revert_amend(repo_path, orig_head)
+        elif repo_path and not regenerate:
+            _revert_staged(repo_path)
+        err = f"Error: {e}"
+        util.display_message(err, error=True)
+        return None, err
+
+
+def commit(assistant=True, regenerate=False, amend=False, refinement=None):
+    """
+    Generates a commit message. By default, it stages all changes and creates
+    a new commit. If `regenerate` is True, it regenerates the message for the
+    HEAD commit and amends it. If `amend` is True, it stages changes, amends them
+    into HEAD, and regenerates the message based on the new combined diff.
+    Offloads commit message generation to the agent server.
+    """
+    util.log_info(
+        f"commit(assistant={assistant}, regenerate={regenerate}, amend={amend}, refinement='{refinement}')"
+    )
+    repo_path = util.get_git_repo_root()
+    if not repo_path:
+        return  # Error handled by helper
+
+    commit_ctx, _err = prepare_commit(repo_path, amend=amend, regenerate=regenerate)
+    if not commit_ctx:
+        return
+
+    diff_to_process = commit_ctx["diff_to_process"]
+    diff_stat_output = commit_ctx["diff_stat_output"]
+    files_to_commit = commit_ctx["commit_files"]
+    regenerate = commit_ctx["regenerate"]
+    amend = commit_ctx["amend"]
+    orig_head = commit_ctx["orig_head"]
+
+    try:
         prompt = (
             "Based on the following git diff, generate a commit message with a subject and a body.\n\n"
             "RULES:\n"
@@ -875,19 +1056,8 @@ def commit(assistant=True, regenerate=False, amend=False, refinement=None):
                 msg = "Commit cancelled (sending request to agent server failed)."
             util.display_message(msg, error=True)
 
-    except FileNotFoundError:
-        if amend and orig_head:
-            _revert_amend(repo_path, orig_head)
-        elif repo_path and not regenerate:
-            _revert_staged(repo_path)
-        util.display_message(
-            "Error: `git` command not found. Is it in your PATH?", error=True
-        )
     except Exception as e:
-        if amend and orig_head:
-            _revert_amend(repo_path, orig_head)
-        elif repo_path and not regenerate:
-            _revert_staged(repo_path)
+        revert_commit_prep(commit_ctx)
         util.display_message(f"Error: {e}", error=True)
 
 
@@ -895,14 +1065,16 @@ def finalize_commit():
     """Finalizes the commit after the user closes the commit message buffer."""
     util.log_info("Finalizing commit")
     try:
-        tmp_filename = vim.eval("get(b:, 'vimini_commit_tmp_file', '')")
-        repo_path = vim.eval("get(b:, 'vimini_commit_repo_path', '')")
+        tmp_filename = util.to_str(vim.eval("get(b:, 'vimini_commit_tmp_file', '')"))
+        repo_path = util.to_str(vim.eval("get(b:, 'vimini_commit_repo_path', '')"))
         raw_regen = vim.eval("get(b:, 'vimini_commit_regenerate', 0)")
         regenerate = int(raw_regen) if raw_regen else 0
         raw_amend = vim.eval("get(b:, 'vimini_commit_amend', 0)")
         amend = int(raw_amend) if raw_amend else 0
         raw_orig_head = vim.eval("get(b:, 'vimini_commit_orig_head', '')")
-        orig_head = str(raw_orig_head) if raw_orig_head else ""
+        orig_head = util.to_str(raw_orig_head) if raw_orig_head else ""
+        raw_chat_req_id = vim.eval("get(b:, 'vimini_commit_chat_req_id', '')")
+        chat_req_id = str(raw_chat_req_id) if raw_chat_req_id else ""
         raw_files = vim.eval("get(b:, 'vimini_commit_files', '')")
         commit_files = json.loads(raw_files) if raw_files else []
         raw_renames = vim.eval("get(b:, 'vimini_commit_renames', '')")
@@ -926,11 +1098,16 @@ def finalize_commit():
         regenerate = meta.get("regenerate", 0)
     if not rename_pairs:
         rename_pairs = meta.get("renames", [])
+    if not chat_req_id:
+        chat_req_id = str(meta.get("chat_req_id", "") or "")
 
     if not tmp_filename or not os.path.exists(tmp_filename):
         util.log_info("Failed to find commit log file")
         if amend and orig_head and repo_path:
             _revert_amend(repo_path, orig_head)
+        elif not regenerate and repo_path:
+            _revert_staged(repo_path)
+        _notify_chat_commit_error(chat_req_id, "Failed to find commit log file.")
         return
 
     try:
@@ -940,7 +1117,10 @@ def finalize_commit():
     except Exception as e:
         if amend and orig_head and repo_path:
             _revert_amend(repo_path, orig_head)
+        elif not regenerate and repo_path:
+            _revert_staged(repo_path)
         util.display_message(f"Error reading commit message: {e}", error=True)
+        _notify_chat_commit_error(chat_req_id, f"Error reading commit message: {e}")
         return
 
     # Check if all lines are comments or empty
@@ -967,10 +1147,12 @@ def finalize_commit():
                 error=True,
             )
             _revert_staged(repo_path)
+        _notify_chat_commit_refused(chat_req_id)
         return
 
     # Parse file lines to find deselected files (marked with exactly #- )
     deselected_files = []
+    remaining_files = list(commit_files)
     if commit_files:
         stat_header = "# --- Diff stat ---"
         if stat_header not in content:
@@ -991,6 +1173,9 @@ def finalize_commit():
                     error=True,
                 )
                 _revert_staged(repo_path)
+            _notify_chat_commit_error(
+                chat_req_id, "Commit was malformed: missing diff stat header."
+            )
             return
 
         commit_files_set = set(commit_files)
@@ -1028,6 +1213,9 @@ def finalize_commit():
                 util.display_message(
                     "Files cannot be deselected in regenerate mode", error=True
                 )
+                _notify_chat_commit_error(
+                    chat_req_id, "Files cannot be deselected in regenerate mode."
+                )
                 return
         else:
             for fn in commit_files:
@@ -1060,6 +1248,7 @@ def finalize_commit():
                     error=True,
                 )
                 _revert_staged(repo_path)
+            _notify_chat_commit_refused(chat_req_id)
             return
 
         if deselected_files:
@@ -1142,12 +1331,9 @@ def finalize_commit():
                         _revert_amend(repo_path, orig_head)
                     elif not regenerate and repo_path:
                         _revert_staged(repo_path)
-                    elif regenerate and repo_path:
-                        subprocess.run(
-                            ["git", "-C", repo_path, "reset", "HEAD", "--"],
-                            capture_output=True,
-                            check=False,
-                        )
+                    _notify_chat_commit_error(
+                        chat_req_id, f"Failed to unstage deselected files: {err}"
+                    )
                     return
             except Exception as e:
                 util.display_message(
@@ -1157,12 +1343,9 @@ def finalize_commit():
                     _revert_amend(repo_path, orig_head)
                 elif not regenerate and repo_path:
                     _revert_staged(repo_path)
-                elif regenerate and repo_path:
-                    subprocess.run(
-                        ["git", "-C", repo_path, "reset", "HEAD", "--"],
-                        capture_output=True,
-                        check=False,
-                    )
+                _notify_chat_commit_error(
+                    chat_req_id, f"Error unstaging deselected files: {e}"
+                )
                 return
 
     util.log_info("Commit Message accepted")
@@ -1194,32 +1377,37 @@ def finalize_commit():
             util.display_message(
                 f"{action_past} successful: {success_message}", history=True
             )
+            clean_commit_msg = "\n".join(
+                line for line in content.split("\n") if not line.startswith("#")
+            ).strip()
+            if chat_req_id:
+                _notify_chat_commit_accepted(
+                    chat_req_id,
+                    summary=success_message,
+                    committed_files=remaining_files,
+                    excluded_files=deselected_files,
+                    commit_message=clean_commit_msg,
+                )
         else:
             error_message = (commit_result.stderr or commit_result.stdout).strip()
             action_past = "amend" if regenerate else "commit"
             if amend and orig_head:
                 _revert_amend(repo_path, orig_head)
-            elif regenerate and repo_path:
-                subprocess.run(
-                    ["git", "-C", repo_path, "reset", "HEAD", "--"],
-                    capture_output=True,
-                    check=False,
-                )
+            elif not regenerate and repo_path:
+                _revert_staged(repo_path)
             util.display_message(
                 f"Git {action_past} failed: {error_message}", error=True
+            )
+            _notify_chat_commit_error(
+                chat_req_id, f"Git {action_past} failed: {error_message}"
             )
     except Exception as e:
         if amend and orig_head:
             _revert_amend(repo_path, orig_head)
-        elif regenerate and repo_path:
-            subprocess.run(
-                ["git", "-C", repo_path, "reset", "HEAD", "--"],
-                capture_output=True,
-                check=False,
-            )
-        elif repo_path:
+        elif not regenerate and repo_path:
             _revert_staged(repo_path)
         util.display_message(f"Error: {e}", error=True)
+        _notify_chat_commit_error(chat_req_id, f"Error: {e}")
 
 
 _finalize_commit = finalize_commit

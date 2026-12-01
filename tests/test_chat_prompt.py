@@ -135,7 +135,7 @@ def test_chat_system_instruction_test_restraint():
 
 
 def test_waiting_message_format():
-    assert chat.WAITING_MSG == "Waiting for prompt (p to open prompt buffer)"
+    assert chat.WAITING_MSG == "Waiting for prompt (p: prompt, c: commit)"
 
 
 def test_handle_channel_response_done_does_not_open_prompt_window():
@@ -177,6 +177,11 @@ def test_chat_command_registers_p_mapping_and_thinking_highlight():
         commands_run = [call_args[0][0] for call_args in vim.command.call_args_list]
         assert any(
             "nnoremap <buffer><silent> p :py3 from vimini.chat import _open_prompt_from_chat"
+            in cmd
+            for cmd in commands_run
+        )
+        assert any(
+            "nnoremap <buffer><silent> c :py3 from vimini.chat import _open_commit_prompt_from_chat"
             in cmd
             for cmd in commands_run
         )
@@ -583,3 +588,50 @@ def test_clear_pending_a_prefix_only_called_at_start_of_thoughts():
             {"status": "thought", "thought": "Chunk 3...\n", "verbose": True}
         )
         assert mock_clear.call_count == 1
+
+
+def test_send_prompt_handles_bytes_project_root_in_buffer_vars():
+    import vim
+    from vimini import util
+
+    chat_buf = MockBuffer([chat.WELCOME_MSG], number=1, name="[1] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "1"
+    chat_buf.vars["vimini_project_root"] = b"/path/to/my_project"
+
+    captured_req = {}
+
+    def fake_send(req, silent=False):
+        captured_req.update(req)
+        return True
+
+    with (
+        patch.object(vim, "buffers", [chat_buf]),
+        patch("vimini.util.send_channel_request", side_effect=fake_send),
+        patch("vimini.util.get_model_name", return_value="gpt-4o"),
+    ):
+        chat._send_prompt("Hello agent", chat_buf)
+
+        assert captured_req
+        assert captured_req["params"]["project_root"] == "/path/to/my_project"
+        assert isinstance(captured_req["params"]["project_root"], str)
+
+
+def test_send_channel_request_serializes_bytes_without_error():
+    import vim
+    from vimini import util
+
+    req_with_bytes = {
+        "jsonrpc": "2.0",
+        "id": "1",
+        "method": "chat",
+        "params": {
+            "project_root": b"/path/to/repo",
+            "nested": [b"foo", "bar"],
+        },
+    }
+    with (
+        patch.object(vim, "eval", return_value=1),
+        patch.object(vim, "command") as mock_cmd,
+    ):
+        assert util.send_channel_request(req_with_bytes) is True
+        mock_cmd.assert_called_once()

@@ -1193,7 +1193,7 @@ def test_finalize_commit_amend_commit_failure_reverts_amend(tmp_path):
         assert any("Git amend failed" in str(c) for c in err_calls)
 
 
-def test_finalize_commit_regenerate_commit_failure_resets_index(tmp_path):
+def test_finalize_commit_regenerate_commit_failure_does_not_reset_index(tmp_path):
     import vim
 
     tmp_file = tmp_path / "commit_msg_regen_fail.txt"
@@ -1223,6 +1223,7 @@ def test_finalize_commit_regenerate_commit_failure_resets_index(tmp_path):
     with (
         patch.object(vim, "eval", side_effect=mock_eval_fn),
         patch("subprocess.run") as mock_run,
+        patch("vimini.commit._revert_staged") as mock_revert_staged,
         patch("vimini.util.display_message") as mock_display,
     ):
         mock_run.side_effect = lambda cmd, *a, **kw: (
@@ -1234,9 +1235,82 @@ def test_finalize_commit_regenerate_commit_failure_resets_index(tmp_path):
         finalize_commit()
 
         run_cmds = [c[0][0] for c in mock_run.call_args_list]
-        assert ["git", "-C", repo_path, "reset", "HEAD", "--"] in run_cmds
+        assert not any("reset" in cmd for cmd in run_cmds)
+        mock_revert_staged.assert_not_called()
         err_calls = [c for c in mock_display.call_args_list if c.kwargs.get("error")]
         assert any("Git amend failed" in str(c) for c in err_calls)
+
+
+def test_finalize_commit_normal_commit_failure_unstages_for_vimini_and_chat(tmp_path):
+    import vim
+
+    for chat_req_id in ("", "chat-42"):
+        tmp_file = tmp_path / f"commit_msg_fail_{chat_req_id or 'cli'}.txt"
+        repo_path = str(tmp_path)
+        commit_files = ["f1.py"]
+
+        content = (
+            "Normal subject\n\n"
+            "# --- Diff stat ---\n"
+            "# (Press <Space> to toggle file inclusion)\n"
+            "#   f1.py | 1 +\n"
+        )
+        tmp_file.write_text(content, encoding="utf-8")
+
+        def mock_eval_fn(expr, tf=tmp_file, cid=chat_req_id):
+            if "vimini_commit_tmp_file" in expr:
+                return str(tf)
+            if "vimini_commit_repo_path" in expr:
+                return repo_path
+            if "vimini_commit_regenerate" in expr:
+                return 0
+            if "vimini_commit_amend" in expr:
+                return 0
+            if "vimini_commit_orig_head" in expr:
+                return ""
+            if "vimini_commit_chat_req_id" in expr:
+                return cid
+            if "vimini_commit_files" in expr:
+                return json.dumps(commit_files)
+            return ""
+
+        with (
+            patch.object(vim, "eval", side_effect=mock_eval_fn),
+            patch("subprocess.run") as mock_run,
+            patch("vimini.commit._revert_staged") as mock_revert_staged,
+            patch("vimini.commit._notify_chat_commit_error") as mock_notify,
+            patch("vimini.util.display_message") as mock_display,
+        ):
+            mock_run.return_value = MagicMock(
+                returncode=1, stderr="pre-commit hook failed", stdout=""
+            )
+
+            finalize_commit()
+
+            mock_revert_staged.assert_called_once_with(repo_path)
+            err_calls = [
+                c for c in mock_display.call_args_list if c.kwargs.get("error")
+            ]
+            assert any("Git commit failed" in str(c) for c in err_calls)
+            if chat_req_id:
+                mock_notify.assert_called_once()
+
+
+def test_prepare_commit_rejects_amend_and_regenerate_together(tmp_path):
+    from vimini.commit import prepare_commit
+
+    repo_path = str(tmp_path)
+    with (
+        patch("vimini.commit._run_format_command") as mock_format,
+        patch("vimini.commit._stage_changes") as mock_stage,
+        patch("vimini.util.display_message") as mock_display,
+    ):
+        ctx, err = prepare_commit(repo_path, amend=True, regenerate=True)
+        assert ctx is None
+        assert err and "-a" in err and "-r" in err
+        mock_format.assert_not_called()
+        mock_stage.assert_not_called()
+        assert any(c.kwargs.get("error") for c in mock_display.call_args_list)
 
 
 def test_finalize_commit_outer_exception_reverts_staged(tmp_path):

@@ -135,7 +135,7 @@ customizations.
     ```
 
 9.  **Project Configuration (`ViminiConfig`)**:
-    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), the directory path where temporary git worktrees can be created (`worktree`), and the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
+    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), and the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
     ```json
     {
       "version": "0.1",
@@ -143,6 +143,7 @@ customizations.
         "build-command": "make -j$(nproc)",
         "test-command": "pytest",
         "test-timeout": 60,
+        "commit-permission": "User-Only",
         "compilation-needed": false,
         "worktree": "~/.var/vimini/worktree",
         "commit-trailer": "Assisted-by: {model}"
@@ -150,6 +151,12 @@ customizations.
       "files": []
     }
     ```
+
+    **Commit Permissions (`commit-permission`):**
+    - `User-Only` (default): Only the user may initiate commits in chat (via `c` keybinding or `/commit` command). The AI agent will not propose commits unprompted.
+    - `Ask`: The agent may propose commits when appropriate, and the user will be prompted with a confirmation dialog before running the configured `format-command` (if any), staging changes, and opening the commit buffer.
+    - `Allow`: The agent may propose commits without a confirmation dialog — Vimini will automatically run the configured `format-command` (when permitted by `format-permission`, rewriting working tree files), stage changes (or amend `HEAD` if requested), and open the interactive commit buffer for user review and finalization.
+    - `Deny`: Commits in chat are completely disabled.
 
 10. **Global & Backend Configuration (`~/.var/vimini/config.json`)**:
     Vimini manages global settings and model provider backends in `~/.var/vimini/config.json`. If this file does not exist, Vimini automatically generates a default configuration on startup:
@@ -242,6 +249,29 @@ Opens the chat buffer for interactive mode with Gemini.
 ```vim
 :ViminiChat
 ```
+
+#### Interactive Git Commits in Chat
+
+While inside a chat buffer, you can initiate a git commit or have the AI agent propose one based on conversation context:
+
+- **Keybinding (`c`)**: Press `c` in Normal mode within the chat buffer to open the commit prompt.
+- **Command (`/commit`)**: Enter `/commit` in the prompt window.
+
+**Flags & Instructions:**
+The commit prompt accepts optional flags followed by instructions:
+- `-a`: Amend changes into `HEAD` and regenerate the commit message.
+- `-r`: Regenerate the commit message for `HEAD`.
+- `-n`: Omit the `Assisted-by` trailer.
+- Followed by optional refinement instructions (e.g. `c` then `-a Fix regression in parser` or `/commit Include issue reference`).
+
+**Commit Buffer & Review:**
+When a commit is proposed, an interactive `gitcommit` buffer opens displaying the proposed message, trailer, and diff stat.
+- **Toggle file inclusion (`<Space>`)**: Move the cursor over any file in the diff stat and press `<Space>` to exclude it (marked with `#-`). Excluded files will be unstaged and remain in your working tree.
+- **Accept and commit**: Save and close the buffer (`:wq` or `ZZ`). The commit outcome (committed files, excluded files, summary) is reported back to the chat session.
+- **Refuse / cancel**: Close without saving (`:q` or `:q!`). Pre-commit staging is automatically reverted, and a refusal feedback prompt opens so you can instruct the agent on revisions.
+
+When `commit-permission` is set to `Ask` or `Allow`, the AI agent can also proactively propose commits during the conversation when appropriate.
+
 
 ### `:ViminiThinking [on|off]`
 
