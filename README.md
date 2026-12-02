@@ -25,7 +25,7 @@ coding environment.
 ## Requirements
 
 *   Vim (or Neovim) with Python 3 support.
-*   Python 3.6+
+*   Python 3.11+
 *   The `google-genai` Python library. You can install it via pip:
     ```bash
     pip install google-genai
