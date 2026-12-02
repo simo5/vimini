@@ -11,6 +11,8 @@ from vimini.handler import (
     T_PREFIX,
 )
 from vimini.common.config import (
+    CHAT_INTERACTION_CHOICES,
+    CHAT_NOTIFICATION_CHOICES,
     get_global_chat_interaction,
     get_global_chat_notification,
 )
@@ -43,6 +45,8 @@ Q_prefix = "< "
 A_prefix = "> "
 T_prefix = T_PREFIX
 AGENT_REQUEST_PREFIX = "Agent Request: "
+
+_LOGGED_INVALID_PROJECT_OVERRIDES = set()
 
 
 def _get_a_prefix():
@@ -108,6 +112,54 @@ def _write_to_buffer(buffer, content, clear=False, append_to_last=False):
     )
 
 
+def _append_block_to_buffer(buffer, lines, trailing_blank=False):
+    """
+    Appends one or more lines as a visually separated block, ensuring a single
+    leading blank line when the buffer's last line is non-empty and avoiding
+    duplicate blank lines. Optionally appends a single trailing blank line.
+    """
+    if buffer is None:
+        return
+    content_lines = []
+    if isinstance(lines, str):
+        content_lines = lines.split("\n")
+    else:
+        for item in lines:
+            content_lines.extend(str(item).split("\n"))
+    if not content_lines:
+        return
+    out_lines = []
+    if len(buffer) > 0 and str(buffer[-1]) != "":
+        out_lines.append("")
+    out_lines.extend(content_lines)
+    if trailing_blank and out_lines[-1] != "":
+        out_lines.append("")
+    _write_to_buffer(buffer, out_lines)
+
+
+def _set_chat_buffer_name(buffer, target_name):
+    try:
+        buffer.name = target_name
+    except Exception:
+        # Renaming a buffer in Vim can leave behind an unlisted alternate buffer
+        # with the old name, causing E95 when toggling back. Wipe any matching
+        # unlisted, hidden alt buffer without a vimini_job_id and retry once.
+        try:
+            for b in list(vim.buffers):
+                if b.number == buffer.number:
+                    continue
+                if b.name and os.path.basename(b.name) == target_name:
+                    if not b.vars.get("vimini_job_id"):
+                        if (
+                            int(vim.eval(f"buflisted({b.number})")) == 0
+                            and int(vim.eval(f"bufwinnr({b.number})")) == -1
+                        ):
+                            vim.command(f"silent! bwipeout! {b.number}")
+            buffer.name = target_name
+        except Exception as e:
+            util.log_info(f"Error setting chat buffer name '{target_name}': {e}")
+
+
 def _set_waiting(buffer, waiting):
     if buffer is None:
         return
@@ -116,9 +168,9 @@ def _set_waiting(buffer, waiting):
         req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
         base_name = f"[{req_id}] Vimini Chat" if req_id else "Vimini Chat"
         if waiting:
-            buffer.name = f"{base_name} - [Processing...]"
+            _set_chat_buffer_name(buffer, f"{base_name} - [Processing...]")
         else:
-            buffer.name = base_name
+            _set_chat_buffer_name(buffer, base_name)
     except Exception as e:
         util.log_info(f"Error setting chat buffer waiting state: {e}")
 
@@ -130,7 +182,7 @@ def _set_action_required(buffer):
         buffer.vars["vimini_waiting"] = True
         req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
         base_name = f"[{req_id}] Vimini Chat" if req_id else "Vimini Chat"
-        buffer.name = f"{base_name} - [Action Required]"
+        _set_chat_buffer_name(buffer, f"{base_name} - [Action Required]")
     except Exception as e:
         util.log_info(f"Error setting chat buffer action required state: {e}")
 
@@ -419,6 +471,12 @@ def submit_prompt(prompt_buf_num=None, prompt_text=None):
                     )
             else:
                 if denial_type == "commit":
+                    if chat_buf:
+                        _append_block_to_buffer(
+                            chat_buf,
+                            ["[Commit cancelled by user]"],
+                            trailing_blank=True,
+                        )
                     util.display_message(
                         "Commit refused without feedback. Canceling operation...",
                         history=True,
@@ -619,12 +677,10 @@ def handle_chat_commit_accepted(
 ):
     chat_buf = _find_chat_buffer(req_id)
     if chat_buf:
-        lines = [f"\n[Commit successful: {summary}]"]
+        lines = [f"[Commit successful: {summary}]"]
         if excluded_files:
-            lines.append(
-                f"\n[Excluded files left unstaged: {', '.join(excluded_files)}]"
-            )
-        _write_to_buffer(chat_buf, "".join(lines), append_to_last=True)
+            lines.append(f"[Excluded files left unstaged: {', '.join(excluded_files)}]")
+        _append_block_to_buffer(chat_buf, lines, trailing_blank=True)
     send_agent_approval(
         True,
         req_id,
@@ -640,8 +696,8 @@ def handle_chat_commit_accepted(
 def handle_chat_commit_error(req_id, error_message):
     chat_buf = _find_chat_buffer(req_id)
     if chat_buf:
-        _write_to_buffer(
-            chat_buf, f"\n[Commit failed: {error_message}]", append_to_last=True
+        _append_block_to_buffer(
+            chat_buf, [f"[Commit failed: {error_message}]"], trailing_blank=True
         )
     send_agent_approval(False, req_id, error=error_message)
 
@@ -661,6 +717,13 @@ def _on_denial_prompt_closed(prompt_buf_num, req_id):
         if buf is not None:
             buf.vars["vimini_denial_handled"] = 1
         if denial_type == "commit":
+            chat_buf = _find_chat_buffer(str(req_id))
+            if chat_buf:
+                _append_block_to_buffer(
+                    chat_buf,
+                    ["[Commit cancelled by user]"],
+                    trailing_blank=True,
+                )
             util.display_message(
                 "Commit refused without feedback. Canceling operation...", history=True
             )
@@ -839,22 +902,48 @@ def _open_patch_buffer(temp_file, req_id, project_root=None):
         )
 
 
+def _get_project_override_or_global(
+    key, valid_choices, global_getter, project_root=None
+):
+    """
+    Resolves a per-project choice option that may be 'Global Default' or one of
+    `valid_choices`. Explicit valid overrides beat the global setting; 'Global
+    Default', unset, or invalid values fall back to `global_getter()`. Invalid
+    values are logged once via `util.log_info`.
+    """
+    proj_val = get_project_config(key, start_dir=project_root, default="Global Default")
+    if proj_val is None:
+        return global_getter()
+    if isinstance(proj_val, str):
+        norm = proj_val.strip().lower()
+        if norm == "global default":
+            return global_getter()
+        for choice in valid_choices:
+            if norm == choice.lower():
+                return choice
+    warn_key = (project_root or "", key, repr(proj_val))
+    if warn_key not in _LOGGED_INVALID_PROJECT_OVERRIDES:
+        _LOGGED_INVALID_PROJECT_OVERRIDES.add(warn_key)
+        allowed = ", ".join(("Global Default", *valid_choices))
+        util.log_info(
+            f"Invalid per-project '{key}' value {proj_val!r} "
+            f"(expected one of: {allowed}); falling back to global default."
+        )
+    return global_getter()
+
+
 def get_chat_interaction_mode(project_root=None):
     """
     Returns the effective chat interaction mode ('Pop-up' or 'inline') for
     ViminiChat. Per-project 'chat-interaction' overrides the global setting
     only when explicitly set to 'Pop-up' or 'inline' (not 'Global Default').
     """
-    proj_val = get_project_config(
-        "chat-interaction", start_dir=project_root, default="Global Default"
+    return _get_project_override_or_global(
+        "chat-interaction",
+        CHAT_INTERACTION_CHOICES,
+        get_global_chat_interaction,
+        project_root=project_root,
     )
-    if isinstance(proj_val, str):
-        norm = proj_val.strip().lower()
-        if norm == "inline":
-            return "inline"
-        if norm == "pop-up":
-            return "Pop-up"
-    return get_global_chat_interaction()
 
 
 def get_chat_notification_mode(project_root=None):
@@ -864,18 +953,12 @@ def get_chat_notification_mode(project_root=None):
     global setting only when explicitly set to 'Off', 'Terminal Bell', or
     'aplay' (not 'Global Default').
     """
-    proj_val = get_project_config(
-        "chat-notification", start_dir=project_root, default="Global Default"
+    return _get_project_override_or_global(
+        "chat-notification",
+        CHAT_NOTIFICATION_CHOICES,
+        get_global_chat_notification,
+        project_root=project_root,
     )
-    if isinstance(proj_val, str):
-        norm = proj_val.strip().lower()
-        if norm == "off":
-            return "Off"
-        if norm == "terminal bell":
-            return "Terminal Bell"
-        if norm == "aplay":
-            return "aplay"
-    return get_global_chat_notification()
 
 
 def _expand_inline_keys(valid_keys):
@@ -1074,6 +1157,10 @@ class ChatChannelHandler(StreamBufferHandler):
             if buf is not None:
                 _remove_inline_key_mappings(buf.number, pending.get("mapped_keys", []))
 
+    def _write_inline_status(self, buffer, status_line):
+        self.reset_turn_state()
+        _append_block_to_buffer(buffer, [status_line], trailing_blank=True)
+
     def start_inline_request(
         self, buffer, prompt_text, valid_keys, on_answer, project_root=None
     ):
@@ -1083,11 +1170,12 @@ class ChatChannelHandler(StreamBufferHandler):
         normal-mode key mappings strictly for `valid_keys`.
         """
         self.clear_pending_request(buffer=buffer)
+        self.reset_turn_state()
         normalized_keys = {str(k).lower(): v for k, v in valid_keys.items()}
         lines = [
             f"{AGENT_REQUEST_PREFIX}{line}" for line in str(prompt_text).split("\n")
         ]
-        _write_to_buffer(buffer, lines)
+        _append_block_to_buffer(buffer, lines)
         _set_action_required(buffer)
         mapped_keys = _install_inline_key_mappings(
             buffer.number, normalized_keys.keys()
@@ -1157,7 +1245,7 @@ class ChatChannelHandler(StreamBufferHandler):
 
     def _open_commit_buffer_for_ctx(self, subject, body, commit_ctx, project_root=None):
         try:
-            commit.open_commit_buffer(
+            tmp_file = commit.open_commit_buffer(
                 subject=subject,
                 body=body,
                 repo_path=commit_ctx.get("repo_path", ""),
@@ -1169,6 +1257,13 @@ class ChatChannelHandler(StreamBufferHandler):
                 assistant=bool(commit_ctx.get("assistant", True)),
                 chat_req_id=self.req_id,
             )
+            if not tmp_file:
+                # open_commit_buffer() already reported this failure to the
+                # agent (see commit._notify_chat_commit_error), so clear the
+                # waiting state ourselves instead of hoping for a follow-up
+                # "error"/"done" response that may never arrive.
+                _set_waiting(self.get_buffer(), False)
+                return
             notify_root = (
                 project_root
                 or commit_ctx.get("repo_path")
@@ -1181,6 +1276,11 @@ class ChatChannelHandler(StreamBufferHandler):
             send_agent_approval(
                 False, self.req_id, error=f"Error opening commit buffer: {e}"
             )
+            # The rejection above is the only answer the agent gets for this
+            # request. Do not rely on a follow-up "error"/"done" response to
+            # clear the waiting state, otherwise the chat buffer stays stuck
+            # in "[Processing...]" and the user cannot prompt again.
+            _set_waiting(self.get_buffer(), False)
 
     def _prepare_and_open_commit(
         self, subject, body, repo_path, amend, regenerate, assistant, run_format
@@ -1193,6 +1293,10 @@ class ChatChannelHandler(StreamBufferHandler):
             send_agent_approval(
                 False, self.req_id, error=err_msg or "No changes to commit."
             )
+            # Nothing else will be sent for this request: unblock the chat
+            # instead of leaving it in "[Processing...]" until (and unless)
+            # the agent reacts with an "error"/"done" response.
+            _set_waiting(self.get_buffer(), False)
             return
         commit_ctx["assistant"] = assistant
         self._open_commit_buffer_for_ctx(subject, body, commit_ctx)
@@ -1283,7 +1387,7 @@ class ChatChannelHandler(StreamBufferHandler):
                                         if is_approved
                                         else "Denied (Format)."
                                     )
-                                    _write_to_buffer(buffer, status_line)
+                                    self._write_inline_status(buffer, status_line)
                                     self._prepare_and_open_commit(
                                         subject,
                                         body,
@@ -1337,9 +1441,11 @@ class ChatChannelHandler(StreamBufferHandler):
 
                     def _on_commit_answer(_key, is_approved):
                         status_line = (
-                            "Allowed (Commit)." if is_approved else "Denied (Commit)."
+                            "Allowed (Opening commit buffer)."
+                            if is_approved
+                            else "Denied (Commit)."
                         )
-                        _write_to_buffer(buffer, status_line)
+                        self._write_inline_status(buffer, status_line)
                         if is_approved:
                             _continue_after_commit_approval()
                         else:
@@ -1496,7 +1602,7 @@ class ChatChannelHandler(StreamBufferHandler):
                                 if is_approved
                                 else f"Denied ({display_label})."
                             )
-                            _write_to_buffer(buffer, status_line)
+                            self._write_inline_status(buffer, status_line)
                             send_agent_approval(is_approved, self.req_id)
 
                         self.start_inline_request(
@@ -1523,7 +1629,7 @@ class ChatChannelHandler(StreamBufferHandler):
                 self.thought_at_line_start = True
                 self._write_response_chunk(buffer, text)
             self.reset_turn_state()
-            _write_to_buffer(buffer, ["", WAITING_MSG])
+            _append_block_to_buffer(buffer, [WAITING_MSG])
 
         elif status == "terminated":
             self._revert_pending_commit()
@@ -1540,14 +1646,14 @@ class ChatChannelHandler(StreamBufferHandler):
             self.reset_turn_state()
             self._clear_pending_a_prefix(buffer)
             err_msg = result.get("error", "Unknown error")
-            error_lines = [""]
+            error_lines = []
             for line in str(err_msg).split("\n"):
                 if line.startswith("Error: ") or line.startswith("[Error:"):
                     error_lines.append(line)
                 else:
                     error_lines.append(f"Error: {line}")
             error_lines.extend(["Please prompt again to retry later.", "", WAITING_MSG])
-            _write_to_buffer(buffer, error_lines)
+            _append_block_to_buffer(buffer, error_lines)
 
     def handle_error(self, error):
         err_msg = (
@@ -1664,10 +1770,9 @@ def _send_commit_prompt(raw_prompt, buffer):
         else:
             commit.revert_commit_prep(commit_ctx)
         _set_waiting(buffer, False)
-        _write_to_buffer(
+        _append_block_to_buffer(
             buffer,
             [
-                "",
                 "Error: Agent channel is not open",
                 "Please prompt again to retry later.",
                 "",
@@ -1746,10 +1851,9 @@ def _send_prompt(prompt, buffer):
 
     if not util.send_channel_request(req, False):
         _set_waiting(buffer, False)
-        _write_to_buffer(
+        _append_block_to_buffer(
             buffer,
             [
-                "",
                 "Error: Agent channel is not open",
                 "Please prompt again to retry later.",
                 "",

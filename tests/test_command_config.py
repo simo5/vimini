@@ -604,3 +604,115 @@ def test_chat_notification_config_schema_and_defaults():
 
     default_data = create_default_project_data()
     assert default_data["configuration"]["chat-notification"] == "Global Default"
+
+
+def test_project_data_cache_avoids_repeated_reads_and_invalidates_on_save(tmp_path):
+    from vimini.common import util as common_util
+
+    proj_dir = tmp_path / "cached_proj"
+    proj_dir.mkdir()
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    cfg_file = projects_dir / "cached_proj"
+    initial_data = create_default_project_data()
+    initial_data["configuration"]["chat-interaction"] = "inline"
+    initial_data["configuration"]["chat-notification"] = "aplay"
+    initial_data["configuration"]["commit-permission"] = "Ask"
+    cfg_file.write_text(json.dumps(initial_data), encoding="utf-8")
+
+    common_util.invalidate_project_data_cache()
+    try:
+        with (
+            patch.object(common_util, "PROJECTS_DIR", str(projects_dir)),
+            patch(
+                "vimini.common.util.get_git_repo_root", return_value=str(proj_dir)
+            ) as mock_git_root,
+            patch("json.load", wraps=json.load) as mock_json_load,
+        ):
+            # Multiple config reads for the same project_root should hit the cache
+            assert (
+                common_util.get_project_config(
+                    "chat-interaction", start_dir=str(proj_dir)
+                )
+                == "inline"
+            )
+            assert (
+                common_util.get_project_config(
+                    "chat-notification", start_dir=str(proj_dir)
+                )
+                == "aplay"
+            )
+            assert (
+                common_util.get_project_config(
+                    "commit-permission", start_dir=str(proj_dir)
+                )
+                == "Ask"
+            )
+            assert mock_json_load.call_count == 1
+            assert mock_git_root.call_count == 1
+
+            # Mutating returned data from load_project_data must not corrupt the cache
+            loaded = load_project_data(start_dir=str(proj_dir))
+            loaded["configuration"]["chat-notification"] = "Off"
+            assert (
+                common_util.get_project_config(
+                    "chat-notification", start_dir=str(proj_dir)
+                )
+                == "aplay"
+            )
+            assert mock_json_load.call_count == 1
+
+            # Saving via save_project_data invalidates the cache immediately
+            updated = load_project_data(start_dir=str(proj_dir))
+            updated["configuration"]["chat-notification"] = "Terminal Bell"
+            assert save_project_data(updated, start_dir=str(proj_dir)) is True
+
+            assert (
+                common_util.get_project_config(
+                    "chat-notification", start_dir=str(proj_dir)
+                )
+                == "Terminal Bell"
+            )
+            assert mock_json_load.call_count == 2
+            # Subsequent read hits the refreshed cache again
+            assert (
+                common_util.get_project_config(
+                    "chat-notification", start_dir=str(proj_dir)
+                )
+                == "Terminal Bell"
+            )
+            assert mock_json_load.call_count == 2
+
+            # Deleting the project file invalidates the cache and falls back to defaults
+            cfg_file.unlink()
+            assert (
+                common_util.get_project_config(
+                    "chat-notification", start_dir=str(proj_dir)
+                )
+                == "Global Default"
+            )
+    finally:
+        common_util.invalidate_project_data_cache()
+
+
+def test_project_data_cache_eviction_bound(tmp_path):
+    from vimini.common import util as common_util
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+
+    common_util.invalidate_project_data_cache()
+    try:
+        with patch.object(common_util, "PROJECTS_DIR", str(projects_dir)):
+            for i in range(common_util._MAX_PROJECT_CACHE_ENTRIES + 5):
+                p = projects_dir / f"proj_{i}"
+                p.write_text(
+                    json.dumps(create_default_project_data()), encoding="utf-8"
+                )
+                load_project_data(project_name=f"proj_{i}")
+            assert (
+                len(common_util._PROJECT_DATA_CACHE)
+                <= common_util._MAX_PROJECT_CACHE_ENTRIES
+            )
+    finally:
+        common_util.invalidate_project_data_cache()
