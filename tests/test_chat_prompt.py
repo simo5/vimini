@@ -680,7 +680,11 @@ def test_request_tool_permission_ignores_stray_keys():
             return next(keys)
         return 0
 
-    with patch.object(vim, "eval", side_effect=fake_eval), patch.object(vim, "command"):
+    with (
+        patch.object(vim, "eval", side_effect=fake_eval),
+        patch.object(vim, "command"),
+        patch("vimini.chat.notify_chat_user"),
+    ):
         assert chat._request_tool_permission("1", "test_code", "pytest") is False
 
     keys2 = iter([ord("q"), ord("z"), ord("Y")])
@@ -695,6 +699,7 @@ def test_request_tool_permission_ignores_stray_keys():
     with (
         patch.object(vim, "eval", side_effect=fake_eval2),
         patch.object(vim, "command"),
+        patch("vimini.chat.notify_chat_user"),
     ):
         assert chat._request_tool_permission("1", "test_code", "pytest") is True
 
@@ -728,6 +733,7 @@ def test_inline_tool_permission_request_and_response_via_win_execute():
             patch.object(vim, "eval", side_effect=fake_eval),
             patch("vimini.chat.get_project_config", side_effect=fake_project_config),
             patch("vimini.chat.send_agent_approval") as mock_send_approval,
+            patch("vimini.chat.notify_chat_user"),
         ):
             vim.command.reset_mock()
             h.handle_response(
@@ -804,6 +810,7 @@ def test_inline_tool_permission_deny_and_hidden_buffer_fallback():
             patch.object(vim, "eval", return_value=-1),
             patch("vimini.chat.get_project_config", side_effect=fake_project_config),
             patch("vimini.chat.send_agent_approval") as mock_send_approval,
+            patch("vimini.chat.notify_chat_user"),
         ):
             vim.command.reset_mock()
             h.handle_response(
@@ -867,3 +874,328 @@ def test_context_confirm_popup_strict_keys():
             )
     finally:
         context._VIMINI_PENDING_CONTEXT_FILES = None
+
+
+def test_get_chat_notification_mode_precedence():
+    with (
+        patch("vimini.chat.get_project_config", return_value="Global Default"),
+        patch("vimini.chat.get_global_chat_notification", return_value="aplay"),
+    ):
+        assert chat.get_chat_notification_mode("/proj") == "aplay"
+
+    with (
+        patch("vimini.chat.get_project_config", return_value="Global Default"),
+        patch("vimini.chat.get_global_chat_notification", return_value="Terminal Bell"),
+    ):
+        assert chat.get_chat_notification_mode("/proj") == "Terminal Bell"
+
+    with (
+        patch("vimini.chat.get_project_config", return_value="Global Default"),
+        patch("vimini.chat.get_global_chat_notification", return_value="Off"),
+    ):
+        assert chat.get_chat_notification_mode("/proj") == "Off"
+
+    # Per-project explicit override beats global (including Off overriding aplay)
+    with (
+        patch("vimini.chat.get_project_config", return_value="Off"),
+        patch("vimini.chat.get_global_chat_notification", return_value="aplay"),
+    ):
+        assert chat.get_chat_notification_mode("/proj") == "Off"
+
+    with (
+        patch("vimini.chat.get_project_config", return_value="Terminal Bell"),
+        patch("vimini.chat.get_global_chat_notification", return_value="Off"),
+    ):
+        assert chat.get_chat_notification_mode("/proj") == "Terminal Bell"
+
+    with (
+        patch("vimini.chat.get_project_config", return_value="aplay"),
+        patch("vimini.chat.get_global_chat_notification", return_value="Off"),
+    ):
+        assert chat.get_chat_notification_mode("/proj") == "aplay"
+
+
+def test_notify_chat_user_off_and_unrecognized():
+    import vim
+    from vimini import notify
+
+    vim.command.reset_mock()
+    with patch("vimini.notify.subprocess.Popen") as mock_popen:
+        notify.notify_chat_user("Off")
+        notify.notify_chat_user("")
+        notify.notify_chat_user(None)
+        notify.notify_chat_user("unknown")
+        vim.command.assert_not_called()
+        mock_popen.assert_not_called()
+
+
+def test_notify_chat_user_terminal_bell():
+    import vim
+    from vimini import notify
+
+    vim.command.reset_mock()
+    notify.notify_chat_user("Terminal Bell")
+    vim.command.assert_called_once_with('execute "normal! \\<Esc>"')
+
+    # Error from vim.command is caught and logged without raising
+    with (
+        patch.object(vim, "command", side_effect=RuntimeError("no tty")),
+        patch("vimini.notify.util.log_info") as mock_log,
+    ):
+        notify.notify_chat_user("Terminal Bell")
+        assert mock_log.called
+        assert "no tty" in mock_log.call_args[0][0]
+
+
+def test_notify_chat_user_aplay_pcm_and_background_thread():
+    import struct
+    from vimini import notify
+
+    # Verify PCM generation produces valid 16-bit signed PCM and is cached
+    notify._CHIME_PCM_CACHE = None
+    pcm1 = notify._generate_chime_pcm()
+    pcm2 = notify._generate_chime_pcm()
+    assert isinstance(pcm1, bytes)
+    assert len(pcm1) > 0
+    assert len(pcm1) % 2 == 0
+    assert pcm1 is pcm2
+    samples = struct.unpack(f"<{len(pcm1) // 2}h", pcm1)
+    assert any(s != 0 for s in samples)
+
+    created_threads = []
+    mock_proc = MagicMock()
+    mock_proc.communicate.return_value = (b"", b"")
+
+    real_thread_cls = notify.threading.Thread
+
+    def capture_thread(*args, **kwargs):
+        t = real_thread_cls(*args, **kwargs)
+        created_threads.append(t)
+        return t
+
+    with (
+        patch("vimini.notify.subprocess.Popen", return_value=mock_proc) as mock_popen,
+        patch("vimini.notify.threading.Thread", side_effect=capture_thread),
+    ):
+        notify.notify_chat_user("aplay")
+        assert len(created_threads) == 1
+        assert created_threads[0].daemon is True
+        created_threads[0].join(timeout=2)
+
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args.args[0]
+        assert cmd == ["aplay", "-q", "-f", "S16_LE", "-r", "22050", "-c", "1", "-"]
+        mock_proc.communicate.assert_called_once_with(input=pcm1, timeout=5)
+
+    # Missing aplay binary must not raise and should log
+    created_threads.clear()
+    with (
+        patch(
+            "vimini.notify.subprocess.Popen",
+            side_effect=FileNotFoundError("aplay not found"),
+        ),
+        patch("vimini.notify.threading.Thread", side_effect=capture_thread),
+        patch("vimini.notify.util.log_info") as mock_log,
+    ):
+        notify.notify_chat_user("aplay")
+        assert len(created_threads) == 1
+        created_threads[0].join(timeout=2)
+        assert mock_log.called
+        assert "aplay not found" in mock_log.call_args[0][0]
+
+
+def test_notification_triggers_for_chat_interactions(tmp_path):
+    import vim
+
+    chat_buf = MockBuffer(["< test"], number=10, name="[10] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "10"
+    chat_buf.vars["vimini_project_root"] = str(tmp_path)
+    h = chat.ChatChannelHandler("10", buffer=chat_buf)
+    chat.register_handler("10", h)
+
+    try:
+        # 1. Pop-up tool permission triggers notification
+        def fake_eval_popup(expr):
+            if "popup_create" in expr:
+                return 55
+            if "getchar" in expr:
+                return ord("y")
+            return 0
+
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim, "eval", side_effect=fake_eval_popup),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", return_value="Ask"),
+            patch("vimini.chat.get_chat_interaction_mode", return_value="Pop-up"),
+            patch(
+                "vimini.chat.get_chat_notification_mode", return_value="Terminal Bell"
+            ),
+            patch("vimini.chat.notify_chat_user") as mock_notify,
+            patch("vimini.chat.send_agent_approval") as mock_send,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "test_code",
+                    "command": "pytest",
+                }
+            )
+            mock_notify.assert_called_once_with("Terminal Bell")
+            mock_send.assert_called_once_with(True, "10")
+
+        # 2. Inline tool permission triggers notification
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", return_value="Ask"),
+            patch("vimini.chat.get_chat_interaction_mode", return_value="inline"),
+            patch("vimini.chat.get_chat_notification_mode", return_value="aplay"),
+            patch("vimini.chat.notify_chat_user") as mock_notify,
+            patch("vimini.chat.send_agent_approval") as mock_send,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "build_code",
+                    "command": "make",
+                }
+            )
+            mock_notify.assert_called_once_with("aplay")
+            mock_send.assert_not_called()
+            h.clear_pending_request(buffer=chat_buf)
+
+        # 3. apply_patch buffer opening triggers notification
+        patch_file = tmp_path / "change.diff"
+        patch_file.write_text(
+            "--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-old\n+new\n",
+            encoding="utf-8",
+        )
+        patch_buf = MockBuffer(number=11, name="[10] Vimini Code")
+        with (
+            patch.object(vim, "buffers", [chat_buf, patch_buf]),
+            patch.object(vim.current, "buffer", patch_buf),
+            patch.object(vim, "command"),
+            patch("vimini.util.new_split"),
+            patch("vimini.util.display_message"),
+            patch(
+                "vimini.chat.get_chat_notification_mode", return_value="Terminal Bell"
+            ),
+            patch("vimini.chat.notify_chat_user") as mock_notify,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "apply_patch",
+                    "temp_file": str(patch_file),
+                    "file_path": "foo.py",
+                }
+            )
+            mock_notify.assert_called_once_with("Terminal Bell")
+
+        # 4. Auto-Allow and Auto-Deny do NOT trigger notification
+        for perm in ("Allow", "Deny"):
+            with (
+                patch.object(vim, "buffers", [chat_buf]),
+                patch("vimini.chat.get_project_config", return_value=perm),
+                patch("vimini.chat.get_chat_notification_mode", return_value="aplay"),
+                patch("vimini.chat.notify_chat_user") as mock_notify,
+                patch("vimini.chat.send_agent_approval") as mock_send,
+            ):
+                h.handle_response(
+                    {
+                        "status": "tool_use_requested",
+                        "tool": "test_code",
+                        "command": "pytest",
+                    }
+                )
+                mock_notify.assert_not_called()
+                mock_send.assert_called_once_with(perm == "Allow", "10")
+
+        # 5. propose_commit opening commit buffer triggers notification
+        fake_commit_ctx = {
+            "repo_path": str(tmp_path),
+            "diff_stat_output": " foo.py | 1 +",
+            "commit_files": ["foo.py"],
+            "regenerate": False,
+            "amend": False,
+            "orig_head": "",
+        }
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch("vimini.chat.get_project_config", return_value="Allow"),
+            patch(
+                "vimini.commit.prepare_commit",
+                return_value=(dict(fake_commit_ctx), None),
+            ),
+            patch("vimini.commit.open_commit_buffer") as mock_open_commit,
+            patch(
+                "vimini.chat.get_chat_notification_mode", return_value="aplay"
+            ) as mock_get_mode,
+            patch("vimini.chat.notify_chat_user") as mock_notify,
+            patch("vimini.chat.send_agent_approval") as mock_send,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "Add feature",
+                    "body": "Details",
+                    "user_initiated": True,
+                }
+            )
+            mock_open_commit.assert_called_once()
+            mock_get_mode.assert_called_once_with(str(tmp_path))
+            mock_notify.assert_called_once_with("aplay")
+            mock_send.assert_not_called()
+
+        # 6. propose_commit in Ask mode (inline) passes project_root to notification
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", return_value="Ask"),
+            patch("vimini.chat.get_chat_interaction_mode", return_value="inline"),
+            patch(
+                "vimini.chat.get_chat_notification_mode", return_value="Terminal Bell"
+            ) as mock_get_mode,
+            patch("vimini.chat.notify_chat_user") as mock_notify,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "Proposed commit",
+                    "user_initiated": False,
+                }
+            )
+            mock_get_mode.assert_called_once_with(str(tmp_path))
+            mock_notify.assert_called_once_with("Terminal Bell")
+            h.clear_pending_request(buffer=chat_buf)
+
+        # 7. bytes vimini_project_root is decoded safely for apply_patch notification
+        chat_buf.vars["vimini_project_root"] = str(tmp_path).encode("utf-8")
+        with (
+            patch.object(vim, "buffers", [chat_buf, patch_buf]),
+            patch.object(vim.current, "buffer", patch_buf),
+            patch.object(vim, "command"),
+            patch("vimini.util.new_split"),
+            patch("vimini.util.display_message"),
+            patch(
+                "vimini.chat.get_chat_notification_mode", return_value="aplay"
+            ) as mock_get_mode,
+            patch("vimini.chat.notify_chat_user") as mock_notify,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "apply_patch",
+                    "temp_file": str(patch_file),
+                    "file_path": "foo.py",
+                }
+            )
+            mock_get_mode.assert_called_once_with(str(tmp_path))
+            mock_notify.assert_called_once_with("aplay")
+    finally:
+        chat.unregister_handler("10")

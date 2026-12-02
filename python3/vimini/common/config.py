@@ -20,6 +20,9 @@ DEFAULT_API_VERSION = "v1"
 CHAT_INTERACTION_CHOICES = ("Pop-up", "inline")
 DEFAULT_CHAT_INTERACTION = "Pop-up"
 
+CHAT_NOTIFICATION_CHOICES = ("Off", "Terminal Bell", "aplay")
+DEFAULT_CHAT_NOTIFICATION = "Off"
+
 DEFAULT_UI_CONFIG = {
     "thinking_color": "DarkGray",
     "prompt_color": "DarkBlue",
@@ -155,6 +158,25 @@ def normalize_chat_interaction(value):
     )
 
 
+def normalize_chat_notification(value):
+    """
+    Normalizes a chat notification setting to one of CHAT_NOTIFICATION_CHOICES,
+    or returns None if value is None. Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Global configuration 'chat_notification' must be a string")
+    stripped = value.strip()
+    for choice in CHAT_NOTIFICATION_CHOICES:
+        if stripped.lower() == choice.lower():
+            return choice
+    allowed = ", ".join(CHAT_NOTIFICATION_CHOICES)
+    raise ValueError(
+        f"Global configuration 'chat_notification' must be one of: {allowed}"
+    )
+
+
 def create_default_global_config(default_model=None, api_key_file=None):
     """
     Generates a default v1 configuration dictionary.
@@ -162,6 +184,7 @@ def create_default_global_config(default_model=None, api_key_file=None):
     return {
         "default_backend": DEFAULT_BACKEND,
         "chat_interaction": DEFAULT_CHAT_INTERACTION,
+        "chat_notification": DEFAULT_CHAT_NOTIFICATION,
         "backends": {
             DEFAULT_BACKEND: {
                 "api": "genai",
@@ -287,6 +310,10 @@ def validate_global_config(config):
     if "chat_interaction" in config and config["chat_interaction"] is not None:
         config["chat_interaction"] = normalize_chat_interaction(
             config["chat_interaction"]
+        )
+    if "chat_notification" in config and config["chat_notification"] is not None:
+        config["chat_notification"] = normalize_chat_notification(
+            config["chat_notification"]
         )
     return config
 
@@ -439,6 +466,28 @@ def get_global_chat_interaction(config=None):
             except ValueError:
                 pass
     return DEFAULT_CHAT_INTERACTION
+
+
+def get_global_chat_notification(config=None):
+    """
+    Returns the configured global chat notification mode ('Off',
+    'Terminal Bell', or 'aplay'), defaulting to DEFAULT_CHAT_NOTIFICATION ('Off').
+    """
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_CHAT_NOTIFICATION
+    if isinstance(config, dict):
+        val = config.get("chat_notification")
+        if val is not None:
+            try:
+                normalized = normalize_chat_notification(val)
+                if normalized:
+                    return normalized
+            except ValueError:
+                pass
+    return DEFAULT_CHAT_NOTIFICATION
 
 
 def get_default_backend_config(config):

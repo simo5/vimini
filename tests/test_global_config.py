@@ -13,9 +13,11 @@ from vimini.common.config import (
     DEFAULT_MODEL,
     DEFAULT_GEMINI_KEY_FILE,
     DEFAULT_CHAT_INTERACTION,
+    DEFAULT_CHAT_NOTIFICATION,
     DEFAULT_UI_CONFIG,
     create_default_global_config,
     get_global_chat_interaction,
+    get_global_chat_notification,
     normalize_global_config_base_urls,
     strip_api_version,
     validate_global_config,
@@ -35,6 +37,7 @@ def test_create_default_global_config():
     cfg = create_default_global_config()
     assert cfg["default_backend"] == DEFAULT_BACKEND
     assert cfg["chat_interaction"] == DEFAULT_CHAT_INTERACTION
+    assert cfg["chat_notification"] == DEFAULT_CHAT_NOTIFICATION
     assert "active_backend" not in cfg
     assert DEFAULT_BACKEND in cfg["backends"]
     assert "ui" in cfg
@@ -620,3 +623,38 @@ def test_chat_interaction_validation_and_getter():
         ValueError, match="Global configuration 'chat_interaction' must be a string"
     ):
         validate_global_config(dict(base, chat_interaction=123))
+
+
+def test_chat_notification_validation_and_getter():
+    base = {
+        "default_backend": "Gemini",
+        "backends": {"Gemini": {"api": "genai", "api_key_file": "~/.token"}},
+    }
+
+    assert get_global_chat_notification(base) == "Off"
+
+    cfg_bell = dict(base, chat_notification="terminal bell")
+    validate_global_config(cfg_bell)
+    assert cfg_bell["chat_notification"] == "Terminal Bell"
+    assert get_global_chat_notification(cfg_bell) == "Terminal Bell"
+
+    cfg_aplay = dict(base, chat_notification="APLAY")
+    validate_global_config(cfg_aplay)
+    assert cfg_aplay["chat_notification"] == "aplay"
+    assert get_global_chat_notification(cfg_aplay) == "aplay"
+
+    cfg_off = dict(base, chat_notification="off")
+    validate_global_config(cfg_off)
+    assert cfg_off["chat_notification"] == "Off"
+    assert get_global_chat_notification(cfg_off) == "Off"
+
+    with pytest.raises(
+        ValueError,
+        match="Global configuration 'chat_notification' must be one of",
+    ):
+        validate_global_config(dict(base, chat_notification="paplay"))
+
+    with pytest.raises(
+        ValueError, match="Global configuration 'chat_notification' must be a string"
+    ):
+        validate_global_config(dict(base, chat_notification=42))

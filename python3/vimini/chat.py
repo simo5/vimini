@@ -10,7 +10,10 @@ from vimini.handler import (
     get_handler,
     T_PREFIX,
 )
-from vimini.common.config import get_global_chat_interaction
+from vimini.common.config import (
+    get_global_chat_interaction,
+    get_global_chat_notification,
+)
 from vimini.common.util import (
     get_project_config,
     get_project_tool_config,
@@ -23,6 +26,7 @@ from vimini.common.sanitize import (
     sanitize_single_line,
 )
 from vimini.code import _DIFF_SEPARATOR, _process_x_diff_chunks
+from vimini.notify import notify_chat_user
 
 WAITING_MSG = "Waiting for prompt (p: prompt, c: commit)"
 WELCOME_MSG = f"Welcome to Vimini! {WAITING_MSG}"
@@ -684,7 +688,7 @@ def _on_patch_buffer_closed(req_id):
         util.log_info(f"Error in _on_patch_buffer_closed: {e}")
 
 
-def _open_patch_buffer(temp_file, req_id):
+def _open_patch_buffer(temp_file, req_id, project_root=None):
     if not temp_file or not os.path.exists(temp_file):
         util.display_message("Error: Patch temp file does not exist.", error=True)
         send_agent_approval(
@@ -718,12 +722,14 @@ def _open_patch_buffer(temp_file, req_id):
         return
 
     try:
-        project_root = util.get_git_repo_root()
         if not project_root:
-            util.display_message(
-                "Error: Patches can only be applied to git repositories.", error=True
-            )
-            project_root = os.getcwd()
+            project_root = util.get_git_repo_root()
+            if not project_root:
+                util.display_message(
+                    "Error: Patches can only be applied to git repositories.",
+                    error=True,
+                )
+                project_root = os.getcwd()
 
         fixed_lines = []
         raw_chunks = []
@@ -780,6 +786,8 @@ def _open_patch_buffer(temp_file, req_id):
             diff_content = "\n".join(fixed_lines) + "\n"
     except Exception as e:
         util.log_info(f"Error processing patch temp file: {e}")
+    if not project_root:
+        project_root = util.get_git_repo_root() or os.getcwd()
 
     try:
         util.new_split()
@@ -821,6 +829,7 @@ def _open_patch_buffer(temp_file, req_id):
             "Patch buffer opened. Run :ViminiApply to apply changes.", history=True
         )
         vim.command("redraw!")
+        notify_chat_user(get_chat_notification_mode(project_root))
     except Exception as e:
         util.log_info(f"Error creating patch buffer: {e}")
         send_agent_approval(
@@ -846,6 +855,27 @@ def get_chat_interaction_mode(project_root=None):
         if norm == "pop-up":
             return "Pop-up"
     return get_global_chat_interaction()
+
+
+def get_chat_notification_mode(project_root=None):
+    """
+    Returns the effective chat notification mode ('Off', 'Terminal Bell', or
+    'aplay') for ViminiChat. Per-project 'chat-notification' overrides the
+    global setting only when explicitly set to 'Off', 'Terminal Bell', or
+    'aplay' (not 'Global Default').
+    """
+    proj_val = get_project_config(
+        "chat-notification", start_dir=project_root, default="Global Default"
+    )
+    if isinstance(proj_val, str):
+        norm = proj_val.strip().lower()
+        if norm == "off":
+            return "Off"
+        if norm == "terminal bell":
+            return "Terminal Bell"
+        if norm == "aplay":
+            return "aplay"
+    return get_global_chat_notification()
 
 
 def _expand_inline_keys(valid_keys):
@@ -955,7 +985,7 @@ def _handle_inline_response(buf_num, key):
         util.log_info(f"Error handling inline response: {e}")
 
 
-def _request_tool_permission(req_id, tool, cmd=None):
+def _request_tool_permission(req_id, tool, cmd=None, project_root=None):
     if tool == "build_code":
         tool_label = "Build"
     elif tool == "fix_format":
@@ -989,6 +1019,8 @@ def _request_tool_permission(req_id, tool, cmd=None):
         else:
             popup_content.append(f"Tool: {tool}")
         popup_content.extend(["", "---", "Allow execution? [y/n]"])
+
+    notify_chat_user(get_chat_notification_mode(project_root))
 
     confirmed = False
     try:
@@ -1042,7 +1074,9 @@ class ChatChannelHandler(StreamBufferHandler):
             if buf is not None:
                 _remove_inline_key_mappings(buf.number, pending.get("mapped_keys", []))
 
-    def start_inline_request(self, buffer, prompt_text, valid_keys, on_answer):
+    def start_inline_request(
+        self, buffer, prompt_text, valid_keys, on_answer, project_root=None
+    ):
         """
         Displays an inline request in the chat buffer prefixed with
         AGENT_REQUEST_PREFIX (highlighted red) and installs buffer-local
@@ -1063,6 +1097,9 @@ class ChatChannelHandler(StreamBufferHandler):
             "mapped_keys": mapped_keys,
             "on_answer": on_answer,
         }
+        if project_root is None:
+            project_root = _get_project_root(buffer)
+        notify_chat_user(get_chat_notification_mode(project_root))
 
     def _has_pending_a_prefix(self, buffer):
         if not buffer:
@@ -1118,7 +1155,7 @@ class ChatChannelHandler(StreamBufferHandler):
         else:
             _write_to_buffer(buffer, text, append_to_last=True)
 
-    def _open_commit_buffer_for_ctx(self, subject, body, commit_ctx):
+    def _open_commit_buffer_for_ctx(self, subject, body, commit_ctx, project_root=None):
         try:
             commit.open_commit_buffer(
                 subject=subject,
@@ -1132,6 +1169,12 @@ class ChatChannelHandler(StreamBufferHandler):
                 assistant=bool(commit_ctx.get("assistant", True)),
                 chat_req_id=self.req_id,
             )
+            notify_root = (
+                project_root
+                or commit_ctx.get("repo_path")
+                or _get_project_root(self.get_buffer())
+            )
+            notify_chat_user(get_chat_notification_mode(notify_root))
         except Exception as e:
             commit.revert_commit_prep(commit_ctx)
             util.display_message(f"Error opening commit buffer: {e}", error=True)
@@ -1256,10 +1299,14 @@ class ChatChannelHandler(StreamBufferHandler):
                                     prompt_text,
                                     {"y": True, "n": False},
                                     _on_format_answer,
+                                    project_root=project_root,
                                 )
                                 return
                             if not _request_tool_permission(
-                                self.req_id, "fix_format", cmd_or_err
+                                self.req_id,
+                                "fix_format",
+                                cmd_or_err,
+                                project_root=project_root,
                             ):
                                 run_format = False
 
@@ -1307,9 +1354,12 @@ class ChatChannelHandler(StreamBufferHandler):
                         prompt_text,
                         {"y": True, "n": False},
                         _on_commit_answer,
+                        project_root=project_root,
                     )
                     return
-                if not _request_tool_permission(self.req_id, "propose_commit", subject):
+                if not _request_tool_permission(
+                    self.req_id, "propose_commit", subject, project_root=project_root
+                ):
                     send_agent_approval(
                         False,
                         self.req_id,
@@ -1401,7 +1451,8 @@ class ChatChannelHandler(StreamBufferHandler):
             ):
                 send_agent_approval(True, self.req_id)
             elif tool == "apply_patch":
-                _open_patch_buffer(temp_file, self.req_id)
+                project_root = _get_project_root(buffer)
+                _open_patch_buffer(temp_file, self.req_id, project_root=project_root)
             elif tool == "propose_commit":
                 self._handle_propose_commit(result, buffer)
             elif tool in ("build_code", "test_code", "fix_format"):
@@ -1453,9 +1504,12 @@ class ChatChannelHandler(StreamBufferHandler):
                             prompt_text,
                             {"y": True, "n": False},
                             _on_answer,
+                            project_root=project_root,
                         )
                     else:
-                        approved = _request_tool_permission(self.req_id, tool, cmd)
+                        approved = _request_tool_permission(
+                            self.req_id, tool, cmd, project_root=project_root
+                        )
                         send_agent_approval(approved, self.req_id)
             else:
                 send_agent_approval(False, self.req_id)

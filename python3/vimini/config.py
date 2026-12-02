@@ -15,9 +15,12 @@ from vimini.common.util import (
 from vimini.common.config import (
     CHAT_INTERACTION_CHOICES,
     DEFAULT_CHAT_INTERACTION,
+    CHAT_NOTIFICATION_CHOICES,
+    DEFAULT_CHAT_NOTIFICATION,
     MIN_ANTHROPIC_THINKING_BUDGET_TOKENS,
     get_default_backend,
     get_global_chat_interaction,
+    get_global_chat_notification,
     get_global_config,
     get_global_config_path,
     parse_positive_int,
@@ -173,6 +176,22 @@ def _draw_global_config_listing(config_data, config_path=None):
         lines,
         line_map,
         "    # Chat interaction mode for ViminiChat requests (Pop-up or inline)",
+    )
+    raw_chat_notification = config_data.get("chat_notification")
+    if raw_chat_notification:
+        chat_notification_disp = str(raw_chat_notification)
+    else:
+        chat_notification_disp = f"{DEFAULT_CHAT_NOTIFICATION} (default)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  chat_notification = {chat_notification_disp}",
+        ("global", "chat_notification"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Notification when ViminiChat requires user action (Off, Terminal Bell, or aplay)",
     )
     if "active_backend" in config_data:
         active_backend = config_data.get("active_backend", "")
@@ -420,6 +439,21 @@ def edit_global_config_option():
             util.display_message(f"Set 'chat_interaction' to '{next_val}'.")
             return
 
+        if kind == "global" and target[1] == "chat_notification":
+            current = get_global_chat_notification(_VIMINI_PENDING_GLOBAL_CONFIG)
+            idx = -1
+            for i, c in enumerate(CHAT_NOTIFICATION_CHOICES):
+                if current.lower() == c.lower():
+                    idx = i
+                    break
+            next_val = CHAT_NOTIFICATION_CHOICES[
+                (idx + 1) % len(CHAT_NOTIFICATION_CHOICES)
+            ]
+            _VIMINI_PENDING_GLOBAL_CONFIG["chat_notification"] = next_val
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(f"Set 'chat_notification' to '{next_val}'.")
+            return
+
         if kind == "global" and target[1] == "active_backend":
             util.display_message(
                 "active_backend is deprecated and ignored; press 'd' to delete it."
@@ -624,6 +658,14 @@ def delete_or_clear_global_config_option():
             _refresh_global_config_buffer(win, line_num, col)
             util.display_message(
                 f"Reset 'chat_interaction' to default ('{DEFAULT_CHAT_INTERACTION}')."
+            )
+        elif kind == "global" and target[1] == "chat_notification":
+            _VIMINI_PENDING_GLOBAL_CONFIG["chat_notification"] = (
+                DEFAULT_CHAT_NOTIFICATION
+            )
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(
+                f"Reset 'chat_notification' to default ('{DEFAULT_CHAT_NOTIFICATION}')."
             )
         else:
             util.display_message(
