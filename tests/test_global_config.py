@@ -12,8 +12,10 @@ from vimini.common.config import (
     DEFAULT_BACKEND,
     DEFAULT_MODEL,
     DEFAULT_GEMINI_KEY_FILE,
+    DEFAULT_CHAT_INTERACTION,
     DEFAULT_UI_CONFIG,
     create_default_global_config,
+    get_global_chat_interaction,
     normalize_global_config_base_urls,
     strip_api_version,
     validate_global_config,
@@ -32,10 +34,12 @@ from vimini.common.config import (
 def test_create_default_global_config():
     cfg = create_default_global_config()
     assert cfg["default_backend"] == DEFAULT_BACKEND
+    assert cfg["chat_interaction"] == DEFAULT_CHAT_INTERACTION
     assert "active_backend" not in cfg
     assert DEFAULT_BACKEND in cfg["backends"]
     assert "ui" in cfg
     assert cfg["ui"]["thinking_color"] == DEFAULT_UI_CONFIG["thinking_color"]
+    assert cfg["ui"]["agent_request_color"] == "Red"
     gemini = cfg["backends"][DEFAULT_BACKEND]
     assert gemini["api"] == "genai"
     assert gemini["api_key_file"] == DEFAULT_GEMINI_KEY_FILE
@@ -586,3 +590,33 @@ def test_backend_requires_api_key():
         backend_requires_api_key({"api": "openai", "requires_api_key": "yes"}) is True
     )
     assert backend_requires_api_key({"api": "openai", "requires_api_key": "0"}) is False
+
+
+def test_chat_interaction_validation_and_getter():
+    base = {
+        "default_backend": "Gemini",
+        "backends": {"Gemini": {"api": "genai", "api_key_file": "~/.token"}},
+    }
+
+    assert get_global_chat_interaction(base) == "Pop-up"
+
+    cfg_inline = dict(base, chat_interaction="INLINE")
+    validate_global_config(cfg_inline)
+    assert cfg_inline["chat_interaction"] == "inline"
+    assert get_global_chat_interaction(cfg_inline) == "inline"
+
+    cfg_popup = dict(base, chat_interaction="pop-up")
+    validate_global_config(cfg_popup)
+    assert cfg_popup["chat_interaction"] == "Pop-up"
+    assert get_global_chat_interaction(cfg_popup) == "Pop-up"
+
+    with pytest.raises(
+        ValueError,
+        match="Global configuration 'chat_interaction' must be one of",
+    ):
+        validate_global_config(dict(base, chat_interaction="modal"))
+
+    with pytest.raises(
+        ValueError, match="Global configuration 'chat_interaction' must be a string"
+    ):
+        validate_global_config(dict(base, chat_interaction=123))

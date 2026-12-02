@@ -578,3 +578,16 @@ def test_commit_permission_config_schema_and_defaults():
 
     default_data = create_default_project_data()
     assert default_data["configuration"]["commit-permission"] == "User-Only"
+
+
+def test_chat_interaction_config_schema_and_defaults():
+    from vimini.common.util import PROJECT_CONFIG_SCHEMA, create_default_project_data
+
+    assert "chat-interaction" in PROJECT_CONFIG_SCHEMA
+    schema = PROJECT_CONFIG_SCHEMA["chat-interaction"]
+    assert schema["type"] == "choice"
+    assert schema["default"] == "Global Default"
+    assert schema["choices"] == ["Global Default", "Pop-up", "inline"]
+
+    default_data = create_default_project_data()
+    assert default_data["configuration"]["chat-interaction"] == "Global Default"

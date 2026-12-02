@@ -17,6 +17,9 @@ SUPPORTED_API_TYPES = {"genai", "openai", "anthropic"}
 VERSIONED_API_TYPES = ("openai", "anthropic")
 DEFAULT_API_VERSION = "v1"
 
+CHAT_INTERACTION_CHOICES = ("Pop-up", "inline")
+DEFAULT_CHAT_INTERACTION = "Pop-up"
+
 DEFAULT_UI_CONFIG = {
     "thinking_color": "DarkGray",
     "prompt_color": "DarkBlue",
@@ -24,6 +27,7 @@ DEFAULT_UI_CONFIG = {
     "service_color": "Green",
     "error_color": "Red",
     "prompt_hint_color": "Green",
+    "agent_request_color": "Red",
 }
 
 # Global variable holding the current configuration in memory so the config file
@@ -132,12 +136,32 @@ def normalize_global_config_base_urls(config):
     return changed
 
 
+def normalize_chat_interaction(value):
+    """
+    Normalizes a chat interaction setting to one of CHAT_INTERACTION_CHOICES,
+    or returns None if value is empty/None. Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Global configuration 'chat_interaction' must be a string")
+    stripped = value.strip()
+    for choice in CHAT_INTERACTION_CHOICES:
+        if stripped.lower() == choice.lower():
+            return choice
+    allowed = ", ".join(CHAT_INTERACTION_CHOICES)
+    raise ValueError(
+        f"Global configuration 'chat_interaction' must be one of: {allowed}"
+    )
+
+
 def create_default_global_config(default_model=None, api_key_file=None):
     """
     Generates a default v1 configuration dictionary.
     """
     return {
         "default_backend": DEFAULT_BACKEND,
+        "chat_interaction": DEFAULT_CHAT_INTERACTION,
         "backends": {
             DEFAULT_BACKEND: {
                 "api": "genai",
@@ -259,6 +283,11 @@ def validate_global_config(config):
                 )
             if val is not None and not isinstance(val, str):
                 raise ValueError(f"Global configuration 'ui.{key}' must be a string")
+
+    if "chat_interaction" in config and config["chat_interaction"] is not None:
+        config["chat_interaction"] = normalize_chat_interaction(
+            config["chat_interaction"]
+        )
     return config
 
 
@@ -388,6 +417,28 @@ def get_default_backend(config):
                 return DEFAULT_BACKEND
             return next(iter(backends.keys()))
     return DEFAULT_BACKEND
+
+
+def get_global_chat_interaction(config=None):
+    """
+    Returns the configured global chat interaction mode ('Pop-up' or 'inline'),
+    defaulting to DEFAULT_CHAT_INTERACTION ('Pop-up').
+    """
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_CHAT_INTERACTION
+    if isinstance(config, dict):
+        val = config.get("chat_interaction")
+        if val is not None:
+            try:
+                normalized = normalize_chat_interaction(val)
+                if normalized:
+                    return normalized
+            except ValueError:
+                pass
+    return DEFAULT_CHAT_INTERACTION
 
 
 def get_default_backend_config(config):

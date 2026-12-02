@@ -46,6 +46,7 @@ def test_draw_global_config_listing_contains_backends():
 
     assert "Vimini Global Configuration" in text
     assert "default_backend = Gemini" in text
+    assert "chat_interaction = Pop-up (default)" in text
     assert "active_backend" not in text
     assert "> UI PREFERENCES" in text
     assert "thinking_color = DarkGray (default)" in text
@@ -54,6 +55,7 @@ def test_draw_global_config_listing_contains_backends():
     assert "base_url = https://proxy.example/v1" in text
     assert ("ui", "thinking_color") in line_map.values()
     assert ("global", "default_backend") in line_map.values()
+    assert ("global", "chat_interaction") in line_map.values()
     assert ("backend", "Proxy") in line_map.values()
     assert ("backend_field", "Proxy", "default_model") in line_map.values()
 
@@ -226,6 +228,23 @@ def test_prompt_delete_backend_dialog_reject():
         if "popup_close" in expr:
             return 0
         return ""
+
+    with patch.object(vim, "eval", side_effect=mock_vim_eval):
+        assert prompt_delete_backend_dialog("CustomBackend") is False
+
+
+def test_prompt_delete_backend_dialog_ignores_stray_keys():
+    import vim
+    from vimini.config import prompt_delete_backend_dialog
+
+    keys = iter([ord("a"), ord("k"), 27, ord("n")])
+
+    def mock_vim_eval(expr):
+        if "popup_create" in expr:
+            return 101
+        if "getchar" in expr:
+            return next(keys)
+        return 0
 
     with patch.object(vim, "eval", side_effect=mock_vim_eval):
         assert prompt_delete_backend_dialog("CustomBackend") is False
@@ -411,3 +430,38 @@ def test_delete_or_clear_ui_preference_option():
         assert "thinking_color" not in config._VIMINI_PENDING_GLOBAL_CONFIG["ui"]
         assert config._VIMINI_PENDING_GLOBAL_CONFIG["ui"]["prompt_color"] == "Blue"
         mock_msg.assert_called_once_with("Reset 'ui.thinking_color' to default.")
+
+
+def test_edit_and_reset_global_chat_interaction_option():
+    import vim
+    from vimini import config
+
+    config._VIMINI_PENDING_GLOBAL_CONFIG = _sample_global_config()
+    mock_win = MagicMock()
+    mock_win.cursor = (1, 0)
+    mock_win.buffer = MockBuffer()
+
+    with (
+        patch.object(vim.current, "window", mock_win),
+        patch(
+            "vimini.config._get_global_target_at_cursor",
+            return_value=("global", "chat_interaction"),
+        ),
+        patch("vimini.config._refresh_global_config_buffer"),
+        patch("vimini.util.display_message") as mock_msg,
+    ):
+        # Cycle Pop-up -> inline
+        config.edit_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] == "inline"
+        mock_msg.assert_called_with("Set 'chat_interaction' to 'inline'.")
+
+        # Cycle inline -> Pop-up
+        config.edit_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] == "Pop-up"
+        mock_msg.assert_called_with("Set 'chat_interaction' to 'Pop-up'.")
+
+        # Set to inline then reset with 'd'
+        config._VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] = "inline"
+        config.delete_or_clear_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] == "Pop-up"
+        mock_msg.assert_called_with("Reset 'chat_interaction' to default ('Pop-up').")

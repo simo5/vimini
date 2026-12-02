@@ -190,6 +190,10 @@ def test_chat_command_registers_p_mapping_and_thinking_highlight():
             for cmd in commands_run
         )
         assert any("syntax match ViminiThinking '^T>.*'" in cmd for cmd in commands_run)
+        assert any(
+            "syntax match ViminiAgentRequest '^Agent Request:.*'" in cmd
+            for cmd in commands_run
+        )
         # Ensure BufEnter autocmd is not registered
         assert not any("autocmd BufEnter <buffer>" in cmd for cmd in commands_run)
         vim.command.reset_mock()
@@ -635,3 +639,231 @@ def test_send_channel_request_serializes_bytes_without_error():
     ):
         assert util.send_channel_request(req_with_bytes) is True
         mock_cmd.assert_called_once()
+
+
+def test_get_chat_interaction_mode_precedence():
+    with (
+        patch("vimini.chat.get_project_config", return_value="Global Default"),
+        patch("vimini.chat.get_global_chat_interaction", return_value="inline"),
+    ):
+        assert chat.get_chat_interaction_mode("/proj") == "inline"
+
+    with (
+        patch("vimini.chat.get_project_config", return_value="Global Default"),
+        patch("vimini.chat.get_global_chat_interaction", return_value="Pop-up"),
+    ):
+        assert chat.get_chat_interaction_mode("/proj") == "Pop-up"
+
+    # Per-project explicit override beats global
+    with (
+        patch("vimini.chat.get_project_config", return_value="inline"),
+        patch("vimini.chat.get_global_chat_interaction", return_value="Pop-up"),
+    ):
+        assert chat.get_chat_interaction_mode("/proj") == "inline"
+
+    with (
+        patch("vimini.chat.get_project_config", return_value="Pop-up"),
+        patch("vimini.chat.get_global_chat_interaction", return_value="inline"),
+    ):
+        assert chat.get_chat_interaction_mode("/proj") == "Pop-up"
+
+
+def test_request_tool_permission_ignores_stray_keys():
+    import vim
+
+    keys = iter([ord("a"), ord("j"), 27, "\x80ku", ord("n")])
+
+    def fake_eval(expr):
+        if "popup_create" in expr:
+            return 91
+        if "getchar" in expr:
+            return next(keys)
+        return 0
+
+    with patch.object(vim, "eval", side_effect=fake_eval), patch.object(vim, "command"):
+        assert chat._request_tool_permission("1", "test_code", "pytest") is False
+
+    keys2 = iter([ord("q"), ord("z"), ord("Y")])
+
+    def fake_eval2(expr):
+        if "popup_create" in expr:
+            return 92
+        if "getchar" in expr:
+            return next(keys2)
+        return 0
+
+    with (
+        patch.object(vim, "eval", side_effect=fake_eval2),
+        patch.object(vim, "command"),
+    ):
+        assert chat._request_tool_permission("1", "test_code", "pytest") is True
+
+
+def test_inline_tool_permission_request_and_response_via_win_execute():
+    import vim
+
+    chat_buf = MockBuffer(["< run tests", "---"], number=5, name="[5] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "5"
+    other_buf = MockBuffer(["code"], number=9, name="app.py")
+
+    h = chat.ChatChannelHandler("5", buffer=chat_buf)
+    chat.register_handler("5", h)
+
+    def fake_eval(expr):
+        if expr == "bufwinid(5)":
+            return 1005
+        return ""
+
+    def fake_project_config(key, **kwargs):
+        if key == "test-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf, other_buf]),
+            patch.object(vim.current, "buffer", other_buf),
+            patch.object(vim, "eval", side_effect=fake_eval),
+            patch("vimini.chat.get_project_config", side_effect=fake_project_config),
+            patch("vimini.chat.send_agent_approval") as mock_send_approval,
+        ):
+            vim.command.reset_mock()
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "test_code",
+                    "command": "pytest -v",
+                }
+            )
+
+            # Approval must NOT be sent until the user answers inline
+            mock_send_approval.assert_not_called()
+            assert h.pending_request is not None
+            assert chat_buf.vars["vimini_waiting"] is True
+            assert "[Action Required]" in chat_buf.name
+            assert any(
+                line.startswith("Agent Request: ")
+                and "pytest -v" in line
+                and "[y/n]" in line
+                for line in chat_buf
+            )
+
+            # Mappings installed via win_execute on chat window without stealing focus
+            cmds = [c.args[0] for c in vim.command.call_args_list]
+            for key in ("y", "Y", "n", "N"):
+                assert any(
+                    f"win_execute(1005" in c
+                    and f"nnoremap <buffer><silent> {key} " in c
+                    for c in cmds
+                )
+
+            # Invalid key must be ignored
+            vim.command.reset_mock()
+            chat._handle_inline_response(5, "x")
+            mock_send_approval.assert_not_called()
+            assert h.pending_request is not None
+
+            # Valid key 'Y' approves, unmaps keys, and sends approval
+            vim.command.reset_mock()
+            chat._handle_inline_response(5, "Y")
+            mock_send_approval.assert_called_once_with(True, "5")
+            assert h.pending_request is None
+            assert "[Processing...]" in chat_buf.name
+            assert any("Allowed (Test)." in line for line in chat_buf)
+
+            unmap_cmds = [c.args[0] for c in vim.command.call_args_list]
+            for key in ("y", "Y", "n", "N"):
+                assert any(f"silent! nunmap <buffer> {key}" in c for c in unmap_cmds)
+    finally:
+        chat.unregister_handler("5")
+
+
+def test_inline_tool_permission_deny_and_hidden_buffer_fallback():
+    import vim
+
+    chat_buf = MockBuffer(["< build"], number=6, name="[6] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "6"
+    other_buf = MockBuffer(["code"], number=9, name="app.py")
+
+    h = chat.ChatChannelHandler("6", buffer=chat_buf)
+    chat.register_handler("6", h)
+
+    def fake_project_config(key, **kwargs):
+        if key == "build-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf, other_buf]),
+            patch.object(vim.current, "buffer", other_buf),
+            patch.object(vim, "eval", return_value=-1),
+            patch("vimini.chat.get_project_config", side_effect=fake_project_config),
+            patch("vimini.chat.send_agent_approval") as mock_send_approval,
+        ):
+            vim.command.reset_mock()
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "build_code",
+                    "command": "make",
+                }
+            )
+
+            cmds = [c.args[0] for c in vim.command.call_args_list]
+            assert any(
+                "autocmd BufWinEnter <buffer=6> ++once" in c
+                and "_sync_inline_mappings(6)" in c
+                for c in cmds
+            )
+
+            # User switches into chat buffer and presses 'n'
+            with patch.object(vim.current, "buffer", chat_buf):
+                vim.command.reset_mock()
+                chat._sync_inline_mappings(6)
+                sync_cmds = [c.args[0] for c in vim.command.call_args_list]
+                assert any("nnoremap <buffer><silent> n " in c for c in sync_cmds)
+
+                chat._handle_inline_response(6, "n")
+                mock_send_approval.assert_called_once_with(False, "6")
+                assert h.pending_request is None
+                assert any("Denied (Build)." in line for line in chat_buf)
+    finally:
+        chat.unregister_handler("6")
+
+
+def test_context_confirm_popup_strict_keys():
+    import vim
+    from vimini import context
+
+    keys = iter([ord("x"), 27, ord("a")])
+
+    def fake_eval(expr):
+        if "get(g:, 'context_files'" in expr:
+            return []
+        if "popup_create" in expr:
+            return 88
+        if "getchar" in expr:
+            return next(keys)
+        return 0
+
+    context._VIMINI_PENDING_CONTEXT_FILES = ["foo.py"]
+    try:
+        with (
+            patch.object(vim, "eval", side_effect=fake_eval),
+            patch.object(vim, "command") as mock_cmd,
+            patch("vimini.context.save_project_context_files") as mock_save,
+            patch("vimini.util.display_message"),
+        ):
+            context.confirm_context_files()
+            mock_save.assert_called_once_with(["foo.py"])
+            assert any(
+                'let g:context_files = ["foo.py"]' in c.args[0]
+                for c in mock_cmd.call_args_list
+            )
+    finally:
+        context._VIMINI_PENDING_CONTEXT_FILES = None

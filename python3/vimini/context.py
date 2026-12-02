@@ -609,36 +609,19 @@ def confirm_context_files():
 
         popup_content.extend(["", "---", "Accept changes? [y/n/a]"])
 
-        popup_options = {
-            "title": " Confirm Context ",
-            "line": 0,
-            "col": 0,
-            "minwidth": 40,
-            "maxwidth": 80,
-            "padding": [1, 2, 1, 2],
-            "border": [1, 1, 1, 1],
-            "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-            "close": "none",
-            "zindex": 200,
-        }
-        popup_id = vim.eval(f"popup_create({popup_content}, {popup_options})")
-        vim.command("redraw!")
-
         commit_confirmed = False
         always_save = False
         try:
-            answer_code = vim.eval("getchar()")
-            answer_char = chr(int(answer_code))
-            if answer_char.lower() == "y":
+            answer = util.prompt_popup_choice(
+                popup_content, title=" Confirm Context ", valid_keys=("y", "n", "a")
+            )
+            if answer == "y":
                 commit_confirmed = True
-            elif answer_char.lower() == "a":
+            elif answer == "a":
                 commit_confirmed = True
                 always_save = True
         except (vim.error, ValueError, TypeError):
             pass
-        finally:
-            vim.eval(f"popup_close({popup_id})")
-            vim.command("redraw!")
 
         if commit_confirmed:
             # Use json.dumps to create a string that is a valid Vimscript list literal.
@@ -884,34 +867,17 @@ def _delete_all_files():
             "",
             "Confirm deletion? [y/n]",
         ]
-        popup_options = {
-            "title": " Confirm Deletion ",
-            "line": 0,
-            "col": 0,
-            "minwidth": 40,
-            "maxwidth": 60,
-            "padding": [1, 2, 1, 2],
-            "border": [1, 1, 1, 1],
-            "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-            "close": "none",
-            "zindex": 200,
-        }
-        popup_id = vim.eval(
-            f"popup_create({json.dumps(popup_content)}, {popup_options})"
-        )
-        vim.command("redraw!")
-
         confirmed = False
         try:
-            answer_code = vim.eval("getchar()")
-            answer_char = chr(int(answer_code))
-            if answer_char.lower() == "y":
-                confirmed = True
+            answer = util.prompt_popup_choice(
+                popup_content,
+                title=" Confirm Deletion ",
+                valid_keys=("y", "n"),
+                popup_options={"maxwidth": 60},
+            )
+            confirmed = answer == "y"
         except (vim.error, ValueError, TypeError):
             pass  # confirmed remains False
-        finally:
-            vim.eval(f"popup_close({popup_id})")
-            vim.command("redraw!")
 
         if not confirmed:
             util.display_message("Deletion of all files cancelled.", history=True)

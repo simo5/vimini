@@ -113,7 +113,10 @@ def write_to_buffer(
             buf[:] = lines
         else:
             if append_to_last:
-                if len(buf) > 0 and str(buf[-1]).startswith("Agent Requested:"):
+                if len(buf) > 0 and (
+                    str(buf[-1]).startswith("Agent Requested:")
+                    or str(buf[-1]).startswith("Agent Request:")
+                ):
                     if isinstance(content, str) and not content.startswith("\n"):
                         lines.insert(0, "")
                 if len(buf) > 0:
@@ -314,6 +317,11 @@ def setup_highlights(config=None):
     )
     is_custom_hint = _is_custom("prompt_hint_color")
 
+    agent_request_color = (
+        ui_cfg.get("agent_request_color") or DEFAULT_UI_CONFIG["agent_request_color"]
+    )
+    is_custom_agent_request = _is_custom("agent_request_color")
+
     cmds = [
         _build_highlight_command("ViminiWaiting", waiting_color, is_custom_waiting),
         _build_highlight_command("ViminiPrompt", prompt_color, is_custom_prompt),
@@ -330,12 +338,89 @@ def setup_highlights(config=None):
             is_custom_hint,
             "cterm=italic gui=italic",
         ),
+        _build_highlight_command(
+            "ViminiAgentRequest", agent_request_color, is_custom_agent_request
+        ),
     ]
     for cmd in cmds:
         try:
             vim.command(cmd)
         except Exception:
             pass
+
+
+def _decode_getchar_result(answer_code):
+    """
+    Decodes a Vim getchar() return value into a single character string,
+    or returns "" for special/non-character keys so they are ignored.
+    """
+    if isinstance(answer_code, int):
+        try:
+            return chr(answer_code)
+        except (ValueError, OverflowError):
+            return ""
+    if isinstance(answer_code, bytes):
+        try:
+            answer_code = answer_code.decode("utf-8", errors="ignore")
+        except Exception:
+            return ""
+    if isinstance(answer_code, str):
+        if not answer_code:
+            return ""
+        try:
+            return chr(int(answer_code.strip()))
+        except (ValueError, TypeError):
+            if len(answer_code) == 1:
+                return answer_code
+            return ""
+    return ""
+
+
+def prompt_popup_choice(
+    popup_content, title="", valid_keys=("y", "n"), popup_options=None
+):
+    """
+    Displays a Vim popup dialog and waits strictly until one of `valid_keys`
+    (matched case-insensitively) is pressed, ignoring all other keys.
+    Returns the matched key in lowercase.
+    """
+    opts = {
+        "title": title,
+        "line": 0,
+        "col": 0,
+        "minwidth": 40,
+        "maxwidth": 80,
+        "padding": [1, 2, 1, 2],
+        "border": [1, 1, 1, 1],
+        "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
+        "close": "none",
+        "zindex": 200,
+    }
+    if popup_options:
+        opts.update(popup_options)
+
+    valid_key_set = {str(k).lower() for k in valid_keys}
+    popup_id = vim.eval(f"popup_create({json.dumps(popup_content)}, {opts})")
+    vim.command("redraw!")
+    try:
+        while True:
+            answer_code = vim.eval("getchar()")
+            if answer_code is None:
+                raise RuntimeError("getchar() returned None")
+            answer_char = _decode_getchar_result(answer_code)
+            if answer_char and answer_char.lower() in valid_key_set:
+                return answer_char.lower()
+    finally:
+        try:
+            p_id = int(popup_id)
+        except (ValueError, TypeError):
+            p_id = 1
+        if p_id > 0:
+            try:
+                vim.eval(f"popup_close({p_id})")
+                vim.command("redraw!")
+            except Exception:
+                pass
 
 
 def new_split(split_method=None):

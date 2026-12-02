@@ -10,6 +10,7 @@ from vimini.handler import (
     get_handler,
     T_PREFIX,
 )
+from vimini.common.config import get_global_chat_interaction
 from vimini.common.util import (
     get_project_config,
     get_project_tool_config,
@@ -37,6 +38,7 @@ MAX_CHAT_COMMIT_DIFF_CHARS = 32768
 Q_prefix = "< "
 A_prefix = "> "
 T_prefix = T_PREFIX
+AGENT_REQUEST_PREFIX = "Agent Request: "
 
 
 def _get_a_prefix():
@@ -115,6 +117,18 @@ def _set_waiting(buffer, waiting):
             buffer.name = base_name
     except Exception as e:
         util.log_info(f"Error setting chat buffer waiting state: {e}")
+
+
+def _set_action_required(buffer):
+    if buffer is None:
+        return
+    try:
+        buffer.vars["vimini_waiting"] = True
+        req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
+        base_name = f"[{req_id}] Vimini Chat" if req_id else "Vimini Chat"
+        buffer.name = f"{base_name} - [Action Required]"
+    except Exception as e:
+        util.log_info(f"Error setting chat buffer action required state: {e}")
 
 
 def _prompt_window_exists(req_id=None):
@@ -489,6 +503,7 @@ def _on_chat_buffer_closed(buf_num):
             h = get_handler(req_id)
             if isinstance(h, ChatChannelHandler):
                 h._revert_pending_commit()
+                h.clear_pending_request(buffer=buffer)
             unregister_handler(req_id)
             send_chat_termination(req_id)
         util.display_message("Chat session has been terminated.", history=True)
@@ -815,6 +830,131 @@ def _open_patch_buffer(temp_file, req_id):
         )
 
 
+def get_chat_interaction_mode(project_root=None):
+    """
+    Returns the effective chat interaction mode ('Pop-up' or 'inline') for
+    ViminiChat. Per-project 'chat-interaction' overrides the global setting
+    only when explicitly set to 'Pop-up' or 'inline' (not 'Global Default').
+    """
+    proj_val = get_project_config(
+        "chat-interaction", start_dir=project_root, default="Global Default"
+    )
+    if isinstance(proj_val, str):
+        norm = proj_val.strip().lower()
+        if norm == "inline":
+            return "inline"
+        if norm == "pop-up":
+            return "Pop-up"
+    return get_global_chat_interaction()
+
+
+def _expand_inline_keys(valid_keys):
+    expanded = []
+    seen = set()
+    for key in valid_keys:
+        key_str = str(key)
+        candidates = (
+            [key_str.lower(), key_str.upper()]
+            if len(key_str) == 1 and key_str.isalpha()
+            else [key_str]
+        )
+        for c in candidates:
+            if c and c not in seen:
+                seen.add(c)
+                expanded.append(c)
+    return expanded
+
+
+def _exec_in_buffer(buf_num, vim_cmds):
+    """
+    Executes Vim commands in the context of `buf_num` without stealing focus
+    or disturbing Insert mode in another buffer.
+    Returns True if executed immediately, False if buffer is not visible.
+    """
+    if not vim_cmds:
+        return True
+    try:
+        if getattr(vim.current.buffer, "number", None) == int(buf_num):
+            for cmd in vim_cmds:
+                vim.command(cmd)
+            return True
+    except Exception:
+        pass
+    try:
+        win_id = int(vim.eval(f"bufwinid({int(buf_num)})"))
+    except Exception:
+        win_id = -1
+    if win_id > 0:
+        for cmd in vim_cmds:
+            escaped = cmd.replace("'", "''")
+            vim.command(f"call win_execute({win_id}, '{escaped}')")
+        return True
+    return False
+
+
+def _install_inline_key_mappings(buf_num, valid_keys):
+    mapped_keys = _expand_inline_keys(valid_keys)
+    cmds = [
+        f"nnoremap <buffer><silent> {k} :py3 from vimini.chat import _handle_inline_response; _handle_inline_response({int(buf_num)}, '{k}')<CR>"
+        for k in mapped_keys
+    ]
+    if not _exec_in_buffer(buf_num, cmds):
+        try:
+            vim.command(
+                f"autocmd BufWinEnter <buffer={int(buf_num)}> ++once py3 from vimini.chat import _sync_inline_mappings; _sync_inline_mappings({int(buf_num)})"
+            )
+        except Exception as e:
+            util.log_info(f"Error scheduling inline key mappings: {e}")
+    return mapped_keys
+
+
+def _remove_inline_key_mappings(buf_num, mapped_keys):
+    if not mapped_keys:
+        return
+    cmds = [f"silent! nunmap <buffer> {k}" for k in mapped_keys]
+    _exec_in_buffer(buf_num, cmds)
+
+
+def _sync_inline_mappings(buf_num):
+    try:
+        buffer = _get_buffer(int(buf_num))
+        if buffer is None:
+            return
+        req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
+        handler = get_handler(req_id) if req_id else None
+        if isinstance(handler, ChatChannelHandler) and handler.pending_request:
+            _install_inline_key_mappings(
+                buffer.number, handler.pending_request["valid_keys"].keys()
+            )
+    except Exception as e:
+        util.log_info(f"Error syncing inline key mappings: {e}")
+
+
+def _handle_inline_response(buf_num, key):
+    try:
+        buffer = _get_buffer(int(buf_num))
+        if buffer is None:
+            return
+        req_id = _to_str(buffer.vars.get("vimini_job_id", ""))
+        handler = get_handler(req_id) if req_id else None
+        if not isinstance(handler, ChatChannelHandler) or not handler.pending_request:
+            _remove_inline_key_mappings(buffer.number, [key])
+            return
+        norm_key = str(key).lower()
+        pending = handler.pending_request
+        if norm_key not in pending["valid_keys"]:
+            return
+        handler.pending_request = None
+        _remove_inline_key_mappings(buffer.number, pending.get("mapped_keys", []))
+        _set_waiting(buffer, True)
+        value = pending["valid_keys"][norm_key]
+        on_answer = pending.get("on_answer")
+        if callable(on_answer):
+            on_answer(norm_key, value)
+    except Exception as e:
+        util.log_info(f"Error handling inline response: {e}")
+
+
 def _request_tool_permission(req_id, tool, cmd=None):
     if tool == "build_code":
         tool_label = "Build"
@@ -850,37 +990,14 @@ def _request_tool_permission(req_id, tool, cmd=None):
             popup_content.append(f"Tool: {tool}")
         popup_content.extend(["", "---", "Allow execution? [y/n]"])
 
-    popup_options = {
-        "title": f" Confirm {tool_label} Execution ",
-        "line": 0,
-        "col": 0,
-        "minwidth": 40,
-        "maxwidth": 80,
-        "padding": [1, 2, 1, 2],
-        "border": [1, 1, 1, 1],
-        "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-        "close": "none",
-        "zindex": 200,
-    }
-
     confirmed = False
     try:
-        popup_id = vim.eval(
-            f"popup_create({json.dumps(popup_content)}, {popup_options})"
+        answer = util.prompt_popup_choice(
+            popup_content,
+            title=f" Confirm {tool_label} Execution ",
+            valid_keys=("y", "n"),
         )
-        vim.command("redraw!")
-        try:
-            answer_code = vim.eval("getchar()")
-            try:
-                answer_char = chr(int(answer_code))
-            except (ValueError, TypeError):
-                answer_char = ""
-            if answer_char.lower() == "y":
-                confirmed = True
-        finally:
-            if int(popup_id) > 0:
-                vim.eval(f"popup_close({popup_id})")
-                vim.command("redraw!")
+        confirmed = answer == "y"
     except Exception as e:
         util.log_info(f"Popup creation failed, falling back to confirm: {e}")
         try:
@@ -902,6 +1019,7 @@ class ChatChannelHandler(StreamBufferHandler):
 
     def __init__(self, req_id, buffer=None):
         super().__init__(req_id, buffer=buffer, name_hint="Vimini Chat")
+        self.pending_request = None
         self.reset_turn_state()
         self.pending_commit_ctx = None
         self.last_commit_options = None
@@ -915,6 +1033,36 @@ class ChatChannelHandler(StreamBufferHandler):
     def reset_turn_state(self):
         super().reset_turn_state()
         self.in_response = False
+
+    def clear_pending_request(self, buffer=None):
+        pending = self.pending_request
+        self.pending_request = None
+        if pending:
+            buf = buffer if buffer is not None else self.get_buffer()
+            if buf is not None:
+                _remove_inline_key_mappings(buf.number, pending.get("mapped_keys", []))
+
+    def start_inline_request(self, buffer, prompt_text, valid_keys, on_answer):
+        """
+        Displays an inline request in the chat buffer prefixed with
+        AGENT_REQUEST_PREFIX (highlighted red) and installs buffer-local
+        normal-mode key mappings strictly for `valid_keys`.
+        """
+        self.clear_pending_request(buffer=buffer)
+        normalized_keys = {str(k).lower(): v for k, v in valid_keys.items()}
+        lines = [
+            f"{AGENT_REQUEST_PREFIX}{line}" for line in str(prompt_text).split("\n")
+        ]
+        _write_to_buffer(buffer, lines)
+        _set_action_required(buffer)
+        mapped_keys = _install_inline_key_mappings(
+            buffer.number, normalized_keys.keys()
+        )
+        self.pending_request = {
+            "valid_keys": normalized_keys,
+            "mapped_keys": mapped_keys,
+            "on_answer": on_answer,
+        }
 
     def _has_pending_a_prefix(self, buffer):
         if not buffer:
@@ -970,6 +1118,42 @@ class ChatChannelHandler(StreamBufferHandler):
         else:
             _write_to_buffer(buffer, text, append_to_last=True)
 
+    def _open_commit_buffer_for_ctx(self, subject, body, commit_ctx):
+        try:
+            commit.open_commit_buffer(
+                subject=subject,
+                body=body,
+                repo_path=commit_ctx.get("repo_path", ""),
+                diff_stat_output=commit_ctx.get("diff_stat_output", ""),
+                commit_files=commit_ctx.get("commit_files", []),
+                regenerate=bool(commit_ctx.get("regenerate", False)),
+                amend=bool(commit_ctx.get("amend", False)),
+                orig_head=commit_ctx.get("orig_head", ""),
+                assistant=bool(commit_ctx.get("assistant", True)),
+                chat_req_id=self.req_id,
+            )
+        except Exception as e:
+            commit.revert_commit_prep(commit_ctx)
+            util.display_message(f"Error opening commit buffer: {e}", error=True)
+            send_agent_approval(
+                False, self.req_id, error=f"Error opening commit buffer: {e}"
+            )
+
+    def _prepare_and_open_commit(
+        self, subject, body, repo_path, amend, regenerate, assistant, run_format
+    ):
+        prep_kwargs = {"amend": amend, "regenerate": regenerate}
+        if not run_format:
+            prep_kwargs["run_format"] = False
+        commit_ctx, err_msg = commit.prepare_commit(repo_path, **prep_kwargs)
+        if not commit_ctx:
+            send_agent_approval(
+                False, self.req_id, error=err_msg or "No changes to commit."
+            )
+            return
+        commit_ctx["assistant"] = assistant
+        self._open_commit_buffer_for_ctx(subject, body, commit_ctx)
+
     def _handle_propose_commit(self, result, buffer):
         # Defense in depth: the subject is written into the commit buffer and
         # into popup content, so re-sanitize it even though the agent already
@@ -979,7 +1163,6 @@ class ChatChannelHandler(StreamBufferHandler):
         amend_arg = bool(result.get("amend", False))
         user_initiated = bool(result.get("user_initiated", False))
 
-        commit_ctx = None
         if subject_err:
             util.log_info(f"Rejected unsafe commit subject: {subject_err}")
             # Do not leave a prepared (staged) commit dangling when refusing.
@@ -990,37 +1173,22 @@ class ChatChannelHandler(StreamBufferHandler):
         if self.pending_commit_ctx is not None:
             commit_ctx = self.pending_commit_ctx
             self.pending_commit_ctx = None
-        else:
-            repo_path = _get_repo_path(buffer)
-            project_root = repo_path or os.getcwd()
-            perm = _commit_permission(project_root)
-            perm_val = perm.strip().lower() if isinstance(perm, str) else "user-only"
-            if perm_val == "deny":
-                send_agent_approval(
-                    False,
-                    self.req_id,
-                    error="Commit denied by project configuration (commit-permission = Deny).",
-                )
-                return
-            if not user_initiated:
-                if perm_val not in ("ask", "allow"):
-                    send_agent_approval(
-                        False,
-                        self.req_id,
-                        error="Commit denied: project commit-permission is User-Only.",
-                    )
-                    return
-                if perm_val == "ask":
-                    if not _request_tool_permission(
-                        self.req_id, "propose_commit", subject
-                    ):
-                        send_agent_approval(
-                            False,
-                            self.req_id,
-                            error="Commit request was refused by the user.",
-                        )
-                        return
+            self._open_commit_buffer_for_ctx(subject, body, commit_ctx)
+            return
 
+        repo_path = _get_repo_path(buffer)
+        project_root = repo_path or os.getcwd()
+        perm = _commit_permission(project_root)
+        perm_val = perm.strip().lower() if isinstance(perm, str) else "user-only"
+        if perm_val == "deny":
+            send_agent_approval(
+                False,
+                self.req_id,
+                error="Commit denied by project configuration (commit-permission = Deny).",
+            )
+            return
+
+        def _continue_after_commit_approval():
             if not repo_path:
                 send_agent_approval(
                     False, self.req_id, error="Not inside a git repository."
@@ -1056,41 +1224,100 @@ class ChatChannelHandler(StreamBufferHandler):
                         is_valid, cmd_or_err = validate_tool_call(
                             "format", {}, format_config
                         )
-                        if is_valid and not _request_tool_permission(
-                            self.req_id, "fix_format", cmd_or_err
-                        ):
-                            run_format = False
+                        if is_valid:
+                            if get_chat_interaction_mode(project_root) == "inline":
+                                safe_cmd = sanitize_single_line(
+                                    cmd_or_err, max_length=MAX_DISPLAY_LINE_LENGTH
+                                )
+                                prompt_text = (
+                                    f"Execute Format command ({safe_cmd})? "
+                                    "Allow execution? [y/n]"
+                                )
 
-            prep_kwargs = {"amend": amend, "regenerate": regenerate}
-            if not run_format:
-                prep_kwargs["run_format"] = False
-            commit_ctx, err_msg = commit.prepare_commit(repo_path, **prep_kwargs)
-            if not commit_ctx:
+                                def _on_format_answer(_key, is_approved):
+                                    status_line = (
+                                        "Allowed (Format)."
+                                        if is_approved
+                                        else "Denied (Format)."
+                                    )
+                                    _write_to_buffer(buffer, status_line)
+                                    self._prepare_and_open_commit(
+                                        subject,
+                                        body,
+                                        repo_path,
+                                        amend,
+                                        regenerate,
+                                        assistant,
+                                        run_format=is_approved,
+                                    )
+
+                                self.start_inline_request(
+                                    buffer,
+                                    prompt_text,
+                                    {"y": True, "n": False},
+                                    _on_format_answer,
+                                )
+                                return
+                            if not _request_tool_permission(
+                                self.req_id, "fix_format", cmd_or_err
+                            ):
+                                run_format = False
+
+            self._prepare_and_open_commit(
+                subject,
+                body,
+                repo_path,
+                amend,
+                regenerate,
+                assistant,
+                run_format=run_format,
+            )
+
+        if not user_initiated:
+            if perm_val not in ("ask", "allow"):
                 send_agent_approval(
-                    False, self.req_id, error=err_msg or "No changes to commit."
+                    False,
+                    self.req_id,
+                    error="Commit denied: project commit-permission is User-Only.",
                 )
                 return
-            commit_ctx["assistant"] = assistant
+            if perm_val == "ask":
+                if get_chat_interaction_mode(project_root) == "inline":
+                    prompt_text = (
+                        f"Propose Git Commit (Subject: {subject})? "
+                        "Allow agent to format, stage changes, and open commit buffer? [y/n]"
+                    )
 
-        try:
-            commit.open_commit_buffer(
-                subject=subject,
-                body=body,
-                repo_path=commit_ctx.get("repo_path", ""),
-                diff_stat_output=commit_ctx.get("diff_stat_output", ""),
-                commit_files=commit_ctx.get("commit_files", []),
-                regenerate=bool(commit_ctx.get("regenerate", False)),
-                amend=bool(commit_ctx.get("amend", False)),
-                orig_head=commit_ctx.get("orig_head", ""),
-                assistant=bool(commit_ctx.get("assistant", True)),
-                chat_req_id=self.req_id,
-            )
-        except Exception as e:
-            commit.revert_commit_prep(commit_ctx)
-            util.display_message(f"Error opening commit buffer: {e}", error=True)
-            send_agent_approval(
-                False, self.req_id, error=f"Error opening commit buffer: {e}"
-            )
+                    def _on_commit_answer(_key, is_approved):
+                        status_line = (
+                            "Allowed (Commit)." if is_approved else "Denied (Commit)."
+                        )
+                        _write_to_buffer(buffer, status_line)
+                        if is_approved:
+                            _continue_after_commit_approval()
+                        else:
+                            send_agent_approval(
+                                False,
+                                self.req_id,
+                                error="Commit request was refused by the user.",
+                            )
+
+                    self.start_inline_request(
+                        buffer,
+                        prompt_text,
+                        {"y": True, "n": False},
+                        _on_commit_answer,
+                    )
+                    return
+                if not _request_tool_permission(self.req_id, "propose_commit", subject):
+                    send_agent_approval(
+                        False,
+                        self.req_id,
+                        error="Commit request was refused by the user.",
+                    )
+                    return
+
+        _continue_after_commit_approval()
 
     def handle_response(self, result):
         if not isinstance(result, dict):
@@ -1195,11 +1422,41 @@ class ChatChannelHandler(StreamBufferHandler):
 
                 if perm_val == "allow":
                     approved = True
+                    send_agent_approval(approved, self.req_id)
                 elif perm_val == "deny":
                     approved = False
+                    send_agent_approval(approved, self.req_id)
                 else:
-                    approved = _request_tool_permission(self.req_id, tool, cmd)
-                send_agent_approval(approved, self.req_id)
+                    interaction_mode = get_chat_interaction_mode(project_root)
+                    if interaction_mode == "inline":
+                        display_label = tool_label.capitalize()
+                        target_desc = (
+                            sanitize_single_line(
+                                cmd, max_length=MAX_DISPLAY_LINE_LENGTH
+                            )
+                            if cmd
+                            else tool
+                        )
+                        prompt_text = f"Execute {display_label} command ({target_desc})? Allow execution? [y/n]"
+
+                        def _on_answer(_key, is_approved):
+                            status_line = (
+                                f"Allowed ({display_label})."
+                                if is_approved
+                                else f"Denied ({display_label})."
+                            )
+                            _write_to_buffer(buffer, status_line)
+                            send_agent_approval(is_approved, self.req_id)
+
+                        self.start_inline_request(
+                            buffer,
+                            prompt_text,
+                            {"y": True, "n": False},
+                            _on_answer,
+                        )
+                    else:
+                        approved = _request_tool_permission(self.req_id, tool, cmd)
+                        send_agent_approval(approved, self.req_id)
             else:
                 send_agent_approval(False, self.req_id)
 
@@ -1216,6 +1473,7 @@ class ChatChannelHandler(StreamBufferHandler):
 
         elif status == "terminated":
             self._revert_pending_commit()
+            self.clear_pending_request(buffer=buffer)
             _set_waiting(buffer, False)
             self.reset_turn_state()
             self._clear_pending_a_prefix(buffer)
@@ -1223,6 +1481,7 @@ class ChatChannelHandler(StreamBufferHandler):
 
         elif status == "error":
             self._revert_pending_commit()
+            self.clear_pending_request(buffer=buffer)
             _set_waiting(buffer, False)
             self.reset_turn_state()
             self._clear_pending_a_prefix(buffer)
@@ -1467,6 +1726,7 @@ def chat():
     vim.command("syntax match ViminiPrompt '^< .*'")
     vim.command("syntax match ViminiThinking '^T>.*'")
     vim.command("syntax match ViminiService '^Agent Requested: .*'")
+    vim.command("syntax match ViminiAgentRequest '^Agent Request:.*'")
     vim.command("syntax match ViminiError '^\\(\\[Error:.*\\|Error:.*\\)'")
     vim.command("syntax match ViminiError '^Please prompt again to retry later.*'")
     vim.command(
