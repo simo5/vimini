@@ -86,6 +86,37 @@ def test_write_to_buffer_appends_and_redraws():
         mock_cmd.assert_any_call("redraw")
 
 
+def test_write_to_buffer_protects_agent_request_line_for_list_content():
+    import vim
+
+    buf = MockBuffer(
+        ["Agent Request: Execute Test command (pytest)? Allow execution? [y/n]"],
+        number=1,
+    )
+    with patch.object(vim, "buffers", [buf]), patch.object(vim, "command"):
+        util.write_to_buffer(
+            buf, ["T> Thinking next step"], append_to_last=True, redraw=False
+        )
+    assert list(buf) == [
+        "Agent Request: Execute Test command (pytest)? Allow execution? [y/n]",
+        "T> Thinking next step",
+    ]
+
+
+def test_find_buffer_by_job_id_prefers_job_id_var_over_name_hint():
+    import vim
+
+    stale_alt = MockBuffer([""], number=1, name="[10] Vimini Chat")
+    real_buf = MockBuffer(
+        ["Hello"], number=2, name="[10] Vimini Chat - [Action Required]"
+    )
+    real_buf.vars["vimini_job_id"] = "10"
+
+    with patch.object(vim, "buffers", [stale_alt, real_buf]):
+        found = util.find_buffer_by_job_id("10", name_hint="Vimini Chat")
+        assert found is real_buf
+
+
 def test_review_channel_handler_thought_and_chunk():
     import vim
 

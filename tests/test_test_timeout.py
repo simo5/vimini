@@ -16,6 +16,7 @@ from vimini.common.util import (
     create_default_project_data,
     upgrade_project_data,
     get_project_config,
+    invalidate_project_data_cache,
 )
 from vimini.agent.chat import ChatSession
 from vimini import config as vimini_config
@@ -90,60 +91,42 @@ def test_get_project_config_test_timeout(tmp_path):
         projects_dir.mkdir(exist_ok=True)
         cfg_file = projects_dir / "proj1"
 
+        def write_timeout(val):
+            cfg_file.write_text(
+                json.dumps({"version": "0.1", "configuration": {"test-timeout": val}}),
+                encoding="utf-8",
+            )
+            invalidate_project_data_cache(str(cfg_file))
+
         # Valid positive int
-        cfg_file.write_text(
-            json.dumps({"version": "0.1", "configuration": {"test-timeout": 120}}),
-            encoding="utf-8",
-        )
+        write_timeout(120)
         assert get_project_config("test-timeout", project_name="proj1") == 120
 
         # Valid numeric string
-        cfg_file.write_text(
-            json.dumps({"version": "0.1", "configuration": {"test-timeout": "90"}}),
-            encoding="utf-8",
-        )
+        write_timeout("90")
         assert get_project_config("test-timeout", project_name="proj1") == 90
 
         # Explicit None falls back to schema default
-        cfg_file.write_text(
-            json.dumps({"version": "0.1", "configuration": {"test-timeout": None}}),
-            encoding="utf-8",
-        )
+        write_timeout(None)
         assert get_project_config("test-timeout", project_name="proj1") == 60
 
         # Sub-second positive float is clamped to the schema minimum of 1s
-        cfg_file.write_text(
-            json.dumps({"version": "0.1", "configuration": {"test-timeout": 0.5}}),
-            encoding="utf-8",
-        )
+        write_timeout(0.5)
         assert get_project_config("test-timeout", project_name="proj1") == 1
 
         # Values exceeding the schema maximum are clamped to 3600s
-        cfg_file.write_text(
-            json.dumps({"version": "0.1", "configuration": {"test-timeout": 600000}}),
-            encoding="utf-8",
-        )
+        write_timeout(600000)
         assert get_project_config("test-timeout", project_name="proj1") == 3600
 
         # Values below the schema minimum are clamped to 1s, exactly like
         # values above the maximum are clamped to the maximum.
         for low_val in (0, -10, "0.4"):
-            cfg_file.write_text(
-                json.dumps(
-                    {"version": "0.1", "configuration": {"test-timeout": low_val}}
-                ),
-                encoding="utf-8",
-            )
+            write_timeout(low_val)
             assert get_project_config("test-timeout", project_name="proj1") == 1
 
         # Unparseable values fall back to the schema default
         for bad_val in ("invalid", True):
-            cfg_file.write_text(
-                json.dumps(
-                    {"version": "0.1", "configuration": {"test-timeout": bad_val}}
-                ),
-                encoding="utf-8",
-            )
+            write_timeout(bad_val)
             assert get_project_config("test-timeout", project_name="proj1") == 60
 
 
@@ -164,6 +147,7 @@ def test_integer_bounds_come_from_schema(tmp_path):
                 ),
                 encoding="utf-8",
             )
+            invalidate_project_data_cache(str(cfg_file))
             return get_project_config("dummy-integer", project_name="proj2")
 
         assert configured(15) == 15
@@ -185,6 +169,7 @@ def test_integer_bounds_come_from_schema(tmp_path):
                 ),
                 encoding="utf-8",
             )
+            invalidate_project_data_cache(str(cfg_file))
             return get_project_config("unbounded-integer", project_name="proj3")
 
         # No schema bounds means no timeout-specific clamping is applied

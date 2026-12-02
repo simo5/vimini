@@ -780,6 +780,15 @@ def test_inline_tool_permission_request_and_response_via_win_execute():
             assert any("Allowed (Test)." in line for line in chat_buf)
 
             unmap_cmds = [c.args[0] for c in vim.command.call_args_list]
+            # Verify blank lines around Agent Request and Allowed status line
+            req_idx = next(
+                i for i, l in enumerate(chat_buf) if l.startswith("Agent Request: ")
+            )
+            assert chat_buf[req_idx - 1] == ""
+            assert chat_buf[req_idx + 1] == ""
+            assert chat_buf[req_idx + 2] == "Allowed (Test)."
+            assert chat_buf[req_idx + 3] == ""
+            assert not any(a == "" and b == "" for a, b in zip(chat_buf, chat_buf[1:]))
             for key in ("y", "Y", "n", "N"):
                 assert any(f"silent! nunmap <buffer> {key}" in c for c in unmap_cmds)
     finally:
@@ -913,6 +922,84 @@ def test_get_chat_notification_mode_precedence():
         patch("vimini.chat.get_global_chat_notification", return_value="Off"),
     ):
         assert chat.get_chat_notification_mode("/proj") == "aplay"
+
+
+def test_invalid_per_project_override_logs_once_and_falls_back():
+    chat._LOGGED_INVALID_PROJECT_OVERRIDES.clear()
+    try:
+        with (
+            patch("vimini.chat.get_project_config", return_value="bell"),
+            patch("vimini.chat.get_global_chat_notification", return_value="aplay"),
+            patch("vimini.chat.util.log_info") as mock_log,
+        ):
+            assert chat.get_chat_notification_mode("/proj_invalid_notif") == "aplay"
+            assert chat.get_chat_notification_mode("/proj_invalid_notif") == "aplay"
+            mock_log.assert_called_once()
+            msg = mock_log.call_args[0][0]
+            assert "chat-notification" in msg
+            assert "'bell'" in msg
+
+        with (
+            patch("vimini.chat.get_project_config", return_value="popup"),
+            patch("vimini.chat.get_global_chat_interaction", return_value="inline"),
+            patch("vimini.chat.util.log_info") as mock_log,
+        ):
+            assert chat.get_chat_interaction_mode("/proj_invalid_inter") == "inline"
+            assert chat.get_chat_interaction_mode("/proj_invalid_inter") == "inline"
+            mock_log.assert_called_once()
+            msg = mock_log.call_args[0][0]
+            assert "chat-interaction" in msg
+            assert "'popup'" in msg
+
+        # Valid values and Global Default must not log warnings
+        with (
+            patch("vimini.chat.get_project_config", return_value="Global Default"),
+            patch("vimini.chat.get_global_chat_notification", return_value="Off"),
+            patch("vimini.chat.util.log_info") as mock_log,
+        ):
+            assert chat.get_chat_notification_mode("/proj_valid") == "Off"
+            mock_log.assert_not_called()
+    finally:
+        chat._LOGGED_INVALID_PROJECT_OVERRIDES.clear()
+
+
+def test_invalid_per_project_value_on_disk_logs_once_and_falls_back(tmp_path, caplog):
+    import json
+    import logging
+    from vimini.common import util as common_util
+
+    proj_dir = tmp_path / "myproj"
+    proj_dir.mkdir()
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    cfg_file = projects_dir / "myproj"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "version": "0.1",
+                "configuration": {"chat-notification": "bell"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    common_util.invalidate_project_data_cache()
+    chat._LOGGED_INVALID_PROJECT_OVERRIDES.clear()
+    try:
+        with (
+            patch.object(common_util, "PROJECTS_DIR", str(projects_dir)),
+            patch("vimini.common.util.get_git_repo_root", return_value=str(proj_dir)),
+            patch("vimini.chat.get_global_chat_notification", return_value="aplay"),
+            caplog.at_level(logging.INFO, logger="vimini"),
+        ):
+            assert chat.get_chat_notification_mode(str(proj_dir)) == "aplay"
+            assert chat.get_chat_notification_mode(str(proj_dir)) == "aplay"
+            records = [r for r in caplog.records if "chat-notification" in r.message]
+            assert len(records) == 1
+            assert "'bell'" in records[0].message
+    finally:
+        common_util.invalidate_project_data_cache()
+        chat._LOGGED_INVALID_PROJECT_OVERRIDES.clear()
 
 
 def test_notify_chat_user_off_and_unrecognized():
@@ -1199,3 +1286,119 @@ def test_notification_triggers_for_chat_interactions(tmp_path):
             mock_notify.assert_called_once_with("aplay")
     finally:
         chat.unregister_handler("10")
+
+
+def test_inline_tool_permission_followed_by_output_and_done_has_no_double_blanks():
+    import vim
+
+    chat_buf = MockBuffer(["< run tests", "---"], number=30, name="[30] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "30"
+    h = chat.ChatChannelHandler("30", buffer=chat_buf)
+    chat.register_handler("30", h)
+
+    def fake_project_config(key, **kwargs):
+        if key == "test-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", side_effect=fake_project_config),
+            patch("vimini.chat.send_agent_approval"),
+            patch("vimini.chat.notify_chat_user"),
+            patch("vimini.util.get_model_name", return_value="Gemini"),
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "test_code",
+                    "command": "pytest -v",
+                }
+            )
+            chat._handle_inline_response(30, "y")
+            h.handle_response(
+                {
+                    "status": "chunk",
+                    "text": "\n[Executing test command: pytest -v...]\n",
+                    "tool_output": True,
+                }
+            )
+            h.handle_response(
+                {
+                    "status": "chunk",
+                    "text": "1 passed\n",
+                    "tool_output": True,
+                }
+            )
+            h.handle_response(
+                {
+                    "status": "chunk",
+                    "text": "\n[Test command succeeded]\n",
+                    "tool_output": True,
+                }
+            )
+            h.handle_response({"status": "done"})
+
+            assert list(chat_buf) == [
+                "< run tests",
+                "---",
+                "Agent Requested: test_code: pytest -v",
+                "",
+                "Agent Request: Execute Test command (pytest -v)? Allow execution? [y/n]",
+                "",
+                "Allowed (Test).",
+                "",
+                "[Executing test command: pytest -v...]",
+                "1 passed",
+                "",
+                "[Test command succeeded]",
+                "",
+                chat.WAITING_MSG,
+            ]
+    finally:
+        chat.unregister_handler("30")
+
+
+def test_set_chat_buffer_name_recovers_from_unlisted_alt_buffer_collision():
+    import vim
+
+    class RenameCollisionBuffer(MockBuffer):
+        def __init__(self, *args, **kwargs):
+            self._fail_once = True
+            super().__init__(*args, **kwargs)
+
+        @property
+        def name(self):
+            return self._name
+
+        @name.setter
+        def name(self, val):
+            if self._fail_once and "[Processing...]" in val:
+                self._fail_once = False
+                raise RuntimeError("E95: Buffer with this name already exists")
+            self._name = val
+
+    chat_buf = RenameCollisionBuffer(["Welcome"], number=40, name="[40] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "40"
+    alt_buf = MockBuffer([""], number=41, name="[40] Vimini Chat - [Processing...]")
+
+    def fake_eval(expr):
+        if expr == "buflisted(41)":
+            return 0
+        if expr == "bufwinnr(41)":
+            return -1
+        return 0
+
+    with (
+        patch.object(vim, "buffers", [chat_buf, alt_buf]),
+        patch.object(vim, "eval", side_effect=fake_eval),
+        patch.object(vim, "command") as mock_cmd,
+    ):
+        chat._set_waiting(chat_buf, True)
+        assert chat_buf.name == "[40] Vimini Chat - [Processing...]"
+        mock_cmd.assert_any_call("silent! bwipeout! 41")

@@ -45,6 +45,7 @@ def find_buffer_by_job_id(job_id, name_hint=None):
         return None
     target_id = to_str(job_id)
     try:
+        # First pass: exact vimini_job_id match takes priority over name hints.
         for buf in vim.buffers:
             try:
                 bid = buf.vars.get("vimini_job_id")
@@ -52,8 +53,11 @@ def find_buffer_by_job_id(job_id, name_hint=None):
                     return buf
             except Exception:
                 pass
-            if name_hint and buf.name and f"[{target_id}] {name_hint}" in buf.name:
-                return buf
+        # Second pass: fallback to buffer name hint if vimini_job_id was not set.
+        if name_hint:
+            for buf in vim.buffers:
+                if buf.name and f"[{target_id}] {name_hint}" in buf.name:
+                    return buf
     except Exception:
         pass
     return None
@@ -109,6 +113,9 @@ def write_to_buffer(
         else:
             lines = [str(content)]
 
+        if not lines:
+            return
+
         if clear:
             buf[:] = lines
         else:
@@ -117,7 +124,7 @@ def write_to_buffer(
                     str(buf[-1]).startswith("Agent Requested:")
                     or str(buf[-1]).startswith("Agent Request:")
                 ):
-                    if isinstance(content, str) and not content.startswith("\n"):
+                    if lines and lines[0] != "":
                         lines.insert(0, "")
                 if len(buf) > 0:
                     buf[-1] += lines[0]

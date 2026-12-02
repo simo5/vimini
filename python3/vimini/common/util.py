@@ -1,6 +1,8 @@
 # Vimini Agent Package
 # Common utility module for vimini without vim dependency.
 import os
+import copy
+import threading
 import tempfile
 import shutil
 import contextlib
@@ -14,6 +16,12 @@ import difflib
 PROJECTS_DIR = os.path.expanduser("~/.var/vimini/projects")
 CURRENT_PROJECT_DATA_VERSION = "0.1"
 DEFAULT_TEST_TIMEOUT = 60
+_MAX_PROJECT_CACHE_ENTRIES = 16
+
+_PROJECT_CACHE_LOCK = threading.Lock()
+_PROJECT_DATA_CACHE = {}  # file_path -> (stat_sig, data_dict)
+_PROJECT_PATH_CACHE = {}  # (PROJECTS_DIR, norm_start_dir) -> file_path
+_LOGGED_INVALID_PROJECT_VALUES = set()  # (scope, key, repr(val))
 
 PROJECT_CONFIG_SCHEMA = {
     "build-command": {
@@ -166,6 +174,67 @@ def get_project_data_file_path(project_name=None, start_dir=None):
     return os.path.join(PROJECTS_DIR, project_name)
 
 
+def _get_file_stat_sig(file_path):
+    try:
+        st = os.stat(file_path)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _resolve_project_data_file_path(project_name=None, start_dir=None):
+    if project_name:
+        return get_project_data_file_path(project_name, start_dir)
+    norm_dir = os.path.realpath(start_dir or os.getcwd())
+    cache_key = (PROJECTS_DIR, norm_dir)
+    with _PROJECT_CACHE_LOCK:
+        if cache_key in _PROJECT_PATH_CACHE:
+            return _PROJECT_PATH_CACHE[cache_key]
+    file_path = get_project_data_file_path(None, norm_dir)
+    with _PROJECT_CACHE_LOCK:
+        if len(_PROJECT_PATH_CACHE) >= _MAX_PROJECT_CACHE_ENTRIES:
+            _PROJECT_PATH_CACHE.pop(next(iter(_PROJECT_PATH_CACHE)))
+        _PROJECT_PATH_CACHE[cache_key] = file_path
+    return file_path
+
+
+def invalidate_project_data_cache(file_path=None):
+    """
+    Invalidates cached project configuration data (and any deduplicated
+    invalid-value diagnostics) for a specific file_path, or all cached
+    projects when file_path is None.
+    """
+    with _PROJECT_CACHE_LOCK:
+        if file_path is None:
+            _PROJECT_DATA_CACHE.clear()
+            _PROJECT_PATH_CACHE.clear()
+            _LOGGED_INVALID_PROJECT_VALUES.clear()
+        else:
+            _PROJECT_DATA_CACHE.pop(file_path, None)
+            stale = {
+                entry
+                for entry in _LOGGED_INVALID_PROJECT_VALUES
+                if entry[0] == file_path
+            }
+            _LOGGED_INVALID_PROJECT_VALUES.difference_update(stale)
+
+
+def _log_invalid_project_choice_once(scope, key, val, choices, fallback):
+    warn_key = (scope or "", key, repr(val))
+    with _PROJECT_CACHE_LOCK:
+        if warn_key in _LOGGED_INVALID_PROJECT_VALUES:
+            return
+        _LOGGED_INVALID_PROJECT_VALUES.add(warn_key)
+    allowed = ", ".join(str(c) for c in choices)
+    logging.getLogger("vimini").info(
+        "Invalid project configuration '%s' value %r (expected one of: %s); falling back to '%s'.",
+        key,
+        val,
+        allowed,
+        fallback,
+    )
+
+
 def get_commit_permission(start_dir=None):
     """
     Returns normalized commit-permission: 'user-only', 'ask', 'allow', or 'deny'.
@@ -254,9 +323,21 @@ def upgrade_project_data(raw_data):
 
 
 def load_project_data(project_name=None, start_dir=None):
-    file_path = get_project_data_file_path(project_name, start_dir)
-    if not file_path or not os.path.exists(file_path):
+    file_path = _resolve_project_data_file_path(project_name, start_dir)
+    if not file_path:
         return create_default_project_data()
+    stat_sig = _get_file_stat_sig(file_path)
+    if stat_sig is None:
+        invalidate_project_data_cache(file_path)
+        return create_default_project_data()
+
+    with _PROJECT_CACHE_LOCK:
+        cached = _PROJECT_DATA_CACHE.get(file_path)
+        if cached is not None and cached[0] == stat_sig:
+            return copy.deepcopy(cached[1])
+    if cached is not None:
+        invalidate_project_data_cache(file_path)
+
     try:
         with open(file_path, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
@@ -267,22 +348,38 @@ def load_project_data(project_name=None, start_dir=None):
             and raw_data.get("version") != CURRENT_PROJECT_DATA_VERSION
         ):
             save_project_data(data, project_name, start_dir)
+            stat_sig = _get_file_stat_sig(file_path)
+        if stat_sig is not None:
+            with _PROJECT_CACHE_LOCK:
+                if len(_PROJECT_DATA_CACHE) >= _MAX_PROJECT_CACHE_ENTRIES:
+                    _PROJECT_DATA_CACHE.pop(next(iter(_PROJECT_DATA_CACHE)))
+                _PROJECT_DATA_CACHE[file_path] = (stat_sig, copy.deepcopy(data))
         return data
     except Exception:
+        invalidate_project_data_cache(file_path)
         raise
 
 
 def save_project_data(data, project_name=None, start_dir=None):
-    file_path = get_project_data_file_path(project_name, start_dir)
+    file_path = _resolve_project_data_file_path(project_name, start_dir)
     if not file_path:
         return False
+    invalidate_project_data_cache(file_path)
+    temp_target = f"{file_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        with open(file_path, "w", encoding="utf-8") as f:
+        with open(temp_target, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+        os.replace(temp_target, file_path)
         return True
     except Exception:
         return False
+    finally:
+        if os.path.exists(temp_target):
+            try:
+                os.remove(temp_target)
+            except OSError:
+                pass
 
 
 def get_project_config(key, project_name=None, start_dir=None, default=None):
@@ -316,7 +413,10 @@ def get_project_config(key, project_name=None, start_dir=None, default=None):
             cleaned = str(val).strip().lower()
             if cleaned in choice_map:
                 return choice_map[cleaned]
-            return schema_info.get("default", default)
+            fallback = schema_info.get("default", default)
+            scope = _resolve_project_data_file_path(project_name, start_dir)
+            _log_invalid_project_choice_once(scope, key, val, choices, fallback)
+            return fallback
         if schema_type == "integer" and val is not None:
             if isinstance(val, bool):
                 return schema_info.get("default", default)

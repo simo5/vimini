@@ -1265,7 +1265,15 @@ def test_handler_propose_commit_inline_interaction():
             chat._handle_inline_response(20, "y")
             mock_prep.assert_called_once_with("/repo", amend=False, regenerate=False)
             mock_open_buf.assert_called_once()
-            assert any("Allowed (Commit)." in line for line in chat_buf)
+            assert any("Allowed (Opening commit buffer)." in line for line in chat_buf)
+            assert not any("Allowed (Commit)." in line for line in chat_buf)
+            # Both Agent Request lines must remain preserved in the buffer
+            request_lines = [
+                line for line in chat_buf if str(line).startswith("Agent Request: ")
+            ]
+            assert len(request_lines) == 2
+            # Ensure no consecutive empty lines (no double blanks)
+            assert not any(a == "" and b == "" for a, b in zip(chat_buf, chat_buf[1:]))
 
         # 3. Allow mode + format-permission=Ask + inline -> inline format prompt
         format_cfg = {"type": "simple", "command": "ruff format ."}
@@ -1310,5 +1318,314 @@ def test_handler_propose_commit_inline_interaction():
             )
             mock_open_buf.assert_called_once()
             assert any("Denied (Format)." in line for line in chat_buf)
+            assert not any(a == "" and b == "" for a, b in zip(chat_buf, chat_buf[1:]))
     finally:
         chat.unregister_handler("20")
+
+
+def test_inline_commit_blank_lines_refusal_retry_and_second_request():
+    import vim
+
+    chat_buf = MockBuffer(
+        ["< Please commit", "---", "T> Preparing commit."],
+        number=21,
+        name="[21] Vimini Chat",
+    )
+    chat_buf.vars["vimini_job_id"] = "21"
+    h = chat.ChatChannelHandler("21", buffer=chat_buf)
+    chat.register_handler("21", h)
+
+    fake_ctx = {
+        "repo_path": "/repo",
+        "diff_to_process": "diff",
+        "diff_stat_output": " a.py | 1 +",
+        "commit_files": ["a.py"],
+        "regenerate": False,
+        "amend": False,
+        "orig_head": "",
+    }
+
+    def cfg_ask_inline(key, **kwargs):
+        if key == "commit-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", side_effect=cfg_ask_inline),
+            patch("vimini.util.get_git_repo_root", return_value="/repo"),
+            patch(
+                "vimini.commit.prepare_commit",
+                side_effect=lambda *a, **kw: (dict(fake_ctx), None),
+            ),
+            patch("vimini.commit.open_commit_buffer"),
+            patch("vimini.chat.send_agent_approval"),
+            patch("vimini.chat.notify_chat_user"),
+            patch("vimini.util.get_model_name", return_value="Gemini"),
+        ):
+            # First inline propose_commit request
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "First commit",
+                    "user_initiated": False,
+                }
+            )
+            # Blank line must separate Agent Requested and Agent Request
+            assert chat_buf[-3] == 'Agent Requested: propose_commit("First commit")'
+            assert chat_buf[-2] == ""
+            assert chat_buf[-1].startswith("Agent Request: Propose Git Commit")
+
+            # Approve opening commit buffer
+            chat._handle_inline_response(21, "y")
+            assert chat_buf[-3] == ""
+            assert chat_buf[-2] == "Allowed (Opening commit buffer)."
+            assert chat_buf[-1] == ""
+
+            # Simulate user refusing commit with feedback in denial prompt
+            prompt_buf = MockBuffer(
+                [chat.HINT_MSG, "Commit denied: Tighten subject"],
+                number=22,
+                name="Prompt",
+            )
+            prompt_buf.vars["vimini_prompt_req_id"] = "21"
+            prompt_buf.vars["vimini_is_denial_prompt"] = 1
+            prompt_buf.vars["vimini_denial_type"] = "commit"
+            prompt_buf.vars["vimini_denial_handled"] = 0
+            with (
+                patch.object(vim, "buffers", [chat_buf, prompt_buf]),
+                patch.object(vim.current, "buffer", prompt_buf),
+            ):
+                chat.submit_prompt(prompt_buf_num=22)
+
+            # Second inline propose_commit request in a later turn
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "Second commit",
+                    "user_initiated": False,
+                }
+            )
+            chat._handle_inline_response(21, "y")
+            chat.handle_chat_commit_accepted(
+                "21",
+                summary="[main 1234abc] Second commit",
+                committed_files=["a.py"],
+            )
+            h.handle_response({"status": "chunk", "text": "Commit created."})
+            h.handle_response({"status": "done"})
+
+            # Both inline request lines and both approval status lines must be preserved
+            req_lines = [l for l in chat_buf if l.startswith("Agent Request: ")]
+            assert len(req_lines) == 2
+            assert "First commit" in req_lines[0]
+            assert "Second commit" in req_lines[1]
+            assert chat_buf.count("Allowed (Opening commit buffer).") == 2
+            assert "[Commit successful: [main 1234abc] Second commit]" in chat_buf
+            assert chat_buf[-2] == ""
+            assert chat_buf[-1] == chat.WAITING_MSG
+            # Never produce double blank lines anywhere
+            assert not any(a == "" and b == "" for a, b in zip(chat_buf, chat_buf[1:]))
+    finally:
+        chat.unregister_handler("21")
+
+
+def test_commit_refusal_without_feedback_logs_cancellation_without_double_blanks():
+    import vim
+
+    chat_buf = MockBuffer(
+        [
+            'Agent Requested: propose_commit("Subject")',
+            "",
+            "Agent Request: Propose Git Commit ... [y/n]",
+            "",
+            "Allowed (Opening commit buffer).",
+            "",
+        ],
+        number=25,
+        name="[25] Vimini Chat",
+    )
+    chat_buf.vars["vimini_job_id"] = "25"
+
+    # 1. Submitting empty commit denial prompt logs cancellation
+    prompt_buf = MockBuffer(
+        [chat.HINT_MSG, chat.COMMIT_DENIAL_PREFIX.strip()],
+        number=26,
+        name="Prompt",
+    )
+    prompt_buf.vars["vimini_prompt_req_id"] = "25"
+    prompt_buf.vars["vimini_is_denial_prompt"] = 1
+    prompt_buf.vars["vimini_denial_type"] = "commit"
+    prompt_buf.vars["vimini_denial_handled"] = 0
+
+    with (
+        patch.object(vim, "buffers", [chat_buf, prompt_buf]),
+        patch.object(vim.current, "buffer", prompt_buf),
+        patch("vimini.chat._find_chat_buffer", return_value=chat_buf),
+        patch("vimini.chat.send_agent_approval") as mock_send,
+    ):
+        chat.submit_prompt(prompt_buf_num=26)
+        mock_send.assert_called_once_with(False, "25", allow_commit_retry=False)
+        assert "[Commit cancelled by user]" in chat_buf
+        assert not any(a == "" and b == "" for a, b in zip(chat_buf, chat_buf[1:]))
+
+    # 2. Closing commit denial prompt also logs cancellation
+    prompt_buf2 = MockBuffer(number=27, name="Prompt")
+    prompt_buf2.vars["vimini_denial_handled"] = 0
+    prompt_buf2.vars["vimini_denial_type"] = "commit"
+    with (
+        patch.object(vim, "buffers", [chat_buf, prompt_buf2]),
+        patch("vimini.chat._get_buffer", return_value=prompt_buf2),
+        patch("vimini.chat._find_chat_buffer", return_value=chat_buf),
+        patch("vimini.chat.send_agent_approval") as mock_send,
+    ):
+        chat._on_denial_prompt_closed(27, "25")
+        mock_send.assert_called_once_with(False, "25", allow_commit_retry=False)
+        assert chat_buf.count("[Commit cancelled by user]") == 2
+        assert not any(a == "" and b == "" for a, b in zip(chat_buf, chat_buf[1:]))
+
+
+def _make_waiting_chat_buf(req_id="30"):
+    chat_buf = MockBuffer(["Welcome"], number=30, name=f"[{req_id}] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = req_id
+    # Simulate the "[Processing...]" state entered when the agent request
+    # (or the inline answer) was sent.
+    chat_buf.vars["vimini_waiting"] = True
+    chat_buf.name = f"[{req_id}] Vimini Chat - [Processing...]"
+    return chat_buf
+
+
+def _assert_not_stuck_waiting(chat_buf, req_id="30"):
+    assert chat_buf.vars["vimini_waiting"] is False
+    assert chat_buf.name == f"[{req_id}] Vimini Chat"
+
+
+def test_prepare_and_open_commit_failure_clears_waiting_state():
+    chat_buf = _make_waiting_chat_buf()
+    h = chat.ChatChannelHandler("30", buffer=chat_buf)
+
+    with (
+        patch("vimini.commit.prepare_commit", return_value=(None, "No changes.")),
+        patch("vimini.chat.send_agent_approval") as mock_approve,
+    ):
+        h._prepare_and_open_commit(
+            "Subject",
+            "Body",
+            "/repo",
+            amend=False,
+            regenerate=False,
+            assistant=True,
+            run_format=True,
+        )
+
+    mock_approve.assert_called_once()
+    assert mock_approve.call_args[0][0] is False
+    assert mock_approve.call_args[1]["error"] == "No changes."
+    # The user must be able to prompt again without waiting for the agent.
+    _assert_not_stuck_waiting(chat_buf)
+
+
+def test_open_commit_buffer_exception_clears_waiting_state():
+    chat_buf = _make_waiting_chat_buf("31")
+    h = chat.ChatChannelHandler("31", buffer=chat_buf)
+    fake_ctx = {"repo_path": "/repo", "amend": False, "regenerate": False}
+
+    with (
+        patch(
+            "vimini.commit.open_commit_buffer",
+            side_effect=RuntimeError("boom"),
+        ),
+        patch("vimini.commit.revert_commit_prep") as mock_revert,
+        patch("vimini.chat.send_agent_approval") as mock_approve,
+        patch("vimini.util.display_message"),
+    ):
+        h._open_commit_buffer_for_ctx("Subject", "Body", fake_ctx)
+
+    mock_revert.assert_called_once_with(fake_ctx)
+    mock_approve.assert_called_once()
+    assert mock_approve.call_args[0][0] is False
+    assert "boom" in mock_approve.call_args[1]["error"]
+    _assert_not_stuck_waiting(chat_buf, "31")
+
+
+def test_open_commit_buffer_returns_none_clears_waiting_state():
+    chat_buf = _make_waiting_chat_buf("32")
+    h = chat.ChatChannelHandler("32", buffer=chat_buf)
+    fake_ctx = {"repo_path": "/repo", "amend": False, "regenerate": False}
+
+    with (
+        # open_commit_buffer() reports the failure to the agent itself via
+        # commit._notify_chat_commit_error() and returns None.
+        patch("vimini.commit.open_commit_buffer", return_value=None),
+        patch("vimini.chat.send_agent_approval") as mock_approve,
+        patch("vimini.chat.notify_chat_user") as mock_notify,
+    ):
+        h._open_commit_buffer_for_ctx("Subject", "Body", fake_ctx)
+
+    mock_approve.assert_not_called()
+    mock_notify.assert_not_called()
+    _assert_not_stuck_waiting(chat_buf, "32")
+
+
+def test_open_commit_buffer_success_keeps_waiting_until_commit_outcome():
+    chat_buf = _make_waiting_chat_buf("33")
+    h = chat.ChatChannelHandler("33", buffer=chat_buf)
+    fake_ctx = {"repo_path": "/repo", "amend": False, "regenerate": False}
+
+    with (
+        patch("vimini.commit.open_commit_buffer", return_value="/tmp/msg.gitcommit"),
+        patch("vimini.chat.send_agent_approval") as mock_approve,
+        patch("vimini.chat.notify_chat_user"),
+    ):
+        h._open_commit_buffer_for_ctx("Subject", "Body", fake_ctx)
+
+    mock_approve.assert_not_called()
+    # Still waiting on the user to accept/refuse the commit buffer.
+    assert chat_buf.vars["vimini_waiting"] is True
+
+
+def test_commit_prep_failure_unblocks_chat_for_next_prompt():
+    import vim
+
+    chat_buf = _make_waiting_chat_buf("34")
+    chat_buf.number = 34
+    h = chat.ChatChannelHandler("34", buffer=chat_buf)
+    chat.register_handler("34", h)
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch(
+                "vimini.commit.prepare_commit", return_value=(None, "Format failed.")
+            ),
+            patch("vimini.chat.send_agent_approval"),
+        ):
+            h._prepare_and_open_commit(
+                "Subject",
+                "Body",
+                "/repo",
+                amend=False,
+                regenerate=False,
+                assistant=True,
+                run_format=True,
+            )
+            _assert_not_stuck_waiting(chat_buf, "34")
+            # With the waiting flag cleared, 'p' opens the prompt again.
+            with (
+                patch("vimini.chat._get_buffer", return_value=chat_buf),
+                patch("vimini.chat._prompt_window_exists", return_value=False),
+                patch("vimini.chat._open_prompt_window") as mock_open,
+            ):
+                chat._open_prompt_from_chat(34)
+                mock_open.assert_called_once_with("34")
+    finally:
+        chat.unregister_handler("34")
