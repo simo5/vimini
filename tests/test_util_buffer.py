@@ -289,6 +289,7 @@ def test_setup_highlights_default_and_custom():
         )
         assert "highlight default ViminiWaiting ctermfg=Green guifg=Green" in commands
         assert any("ViminiService" in c and "cterm=italic" in c for c in commands)
+        assert "highlight default ViminiAgentRequest ctermfg=Red guifg=Red" in commands
 
     with patch.object(vim, "command") as mock_cmd:
         # Test with custom UI preferences
@@ -297,6 +298,7 @@ def test_setup_highlights_default_and_custom():
                 "thinking_color": "Cyan",
                 "prompt_color": "Yellow",
                 "service_color": "ctermfg=244 guifg=#808080",
+                "agent_request_color": "Magenta",
             }
         }
         util.setup_highlights(custom_cfg)
@@ -308,3 +310,57 @@ def test_setup_highlights_default_and_custom():
             in commands
         )
         assert "highlight default ViminiWaiting ctermfg=Green guifg=Green" in commands
+        assert "highlight ViminiAgentRequest ctermfg=Magenta guifg=Magenta" in commands
+
+
+def test_prompt_popup_choice_ignores_invalid_keys_until_valid():
+    import vim
+
+    keys = iter(
+        [
+            ord("x"),
+            ord("j"),
+            27,  # Esc
+            "\x80ku",  # Up arrow special key
+            "",
+            0,
+            str(ord("Y")),  # Vim returns numeric string
+        ]
+    )
+    closed_ids = []
+
+    def fake_eval(expr):
+        if "popup_create" in expr:
+            return 55
+        if "getchar" in expr:
+            return next(keys)
+        if "popup_close" in expr:
+            closed_ids.append(expr)
+            return 0
+        return ""
+
+    with patch.object(vim, "eval", side_effect=fake_eval), patch.object(vim, "command"):
+        res = util.prompt_popup_choice(
+            ["Allow? [y/n]"], title=" Confirm ", valid_keys=("y", "n")
+        )
+        assert res == "y"
+        assert closed_ids == ["popup_close(55)"]
+
+
+def test_prompt_popup_choice_supports_custom_valid_keys():
+    import vim
+
+    keys = iter([ord("q"), ord("z"), ord("A")])
+
+    def fake_eval(expr):
+        if "popup_create" in expr:
+            return 77
+        if "getchar" in expr:
+            return next(keys)
+        return 0
+
+    with patch.object(vim, "eval", side_effect=fake_eval), patch.object(vim, "command"):
+        res = util.prompt_popup_choice(
+            ["Accept? [y/n/a]"], title=" Context ", valid_keys=("y", "n", "a")
+        )
+        assert res == "a"

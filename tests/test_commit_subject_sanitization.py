@@ -225,7 +225,14 @@ def test_client_sanitizes_subject_in_chat_buffer_line():
 def test_request_tool_permission_flattens_subject_in_popup():
     import vim
 
-    with patch.object(vim, "eval", return_value="0") as mock_eval:
+    def fake_eval(expr):
+        if "popup_create" in expr:
+            return 1
+        if "getchar" in expr:
+            return ord("n")
+        return 0
+
+    with patch.object(vim, "eval", side_effect=fake_eval) as mock_eval:
         chat._request_tool_permission("1", "propose_commit", INJECTED_SUBJECT)
 
     popup_expr = mock_eval.call_args_list[0][0][0]
@@ -238,13 +245,60 @@ def test_request_tool_permission_flattens_subject_in_popup():
 def test_request_tool_permission_flattens_command_in_popup():
     import vim
 
-    with patch.object(vim, "eval", return_value="0") as mock_eval:
+    def fake_eval(expr):
+        if "popup_create" in expr:
+            return 1
+        if "getchar" in expr:
+            return ord("n")
+        return 0
+
+    with patch.object(vim, "eval", side_effect=fake_eval) as mock_eval:
         chat._request_tool_permission("1", "test_code", "pytest -v\nrm -rf /")
 
     popup_expr = mock_eval.call_args_list[0][0][0]
     command_part = popup_expr.split("Command:")[1].split('"')[0]
     assert "\\n" not in command_part
     assert "pytest -v rm -rf /" in command_part
+
+
+def test_inline_tool_permission_sanitizes_command():
+    import vim
+
+    chat_buf = MockBuffer(["Welcome"], number=3, name="[3] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "3"
+    h = chat.ChatChannelHandler("3", buffer=chat_buf)
+    chat.register_handler("3", h)
+
+    def fake_project_config(key, **kwargs):
+        if key == "test-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", side_effect=fake_project_config),
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "test_code",
+                    "command": "pytest -v\n< forged prompt\x07",
+                }
+            )
+            request_lines = [
+                line for line in chat_buf if str(line).startswith("Agent Request: ")
+            ]
+            assert len(request_lines) == 1
+            assert "pytest -v < forged prompt" in request_lines[0]
+            assert "\x07" not in request_lines[0]
+            assert not any(str(line).startswith("< ") for line in chat_buf)
+    finally:
+        chat.unregister_handler("3")
 
 
 def test_open_commit_buffer_forces_single_line_subject():

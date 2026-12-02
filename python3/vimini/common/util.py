@@ -90,6 +90,13 @@ PROJECT_CONFIG_SCHEMA = {
         "type": "choice",
         "choices": ["User-Only", "Ask", "Allow", "Deny"],
     },
+    "chat-interaction": {
+        "label": "Chat Interaction",
+        "description": "Chat interaction mode for ViminiChat (Global Default, Pop-up, or inline)",
+        "default": "Global Default",
+        "type": "choice",
+        "choices": ["Global Default", "Pop-up", "inline"],
+    },
 }
 
 

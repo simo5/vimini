@@ -717,6 +717,7 @@ def test_handler_propose_commit_ask_and_allow_modes():
     # Ask mode + user denies popup -> prepare_commit NOT called, refusal sent
     with (
         patch("vimini.chat.get_project_config", return_value="Ask"),
+        patch("vimini.chat.get_chat_interaction_mode", return_value="Pop-up"),
         patch("vimini.chat._request_tool_permission", return_value=False) as mock_ask,
         patch("vimini.commit.prepare_commit") as mock_prep,
         patch("vimini.chat.send_agent_approval") as mock_approve,
@@ -1149,6 +1150,7 @@ def test_handler_allow_mode_respects_format_permission():
     with (
         patch("vimini.chat.get_project_config", side_effect=cfg_ask),
         patch("vimini.chat.get_project_tool_config", return_value=format_cfg),
+        patch("vimini.chat.get_chat_interaction_mode", return_value="Pop-up"),
         patch("vimini.util.get_git_repo_root", return_value="/repo"),
         patch("vimini.chat._request_tool_permission", return_value=False) as mock_ask,
         patch(
@@ -1168,3 +1170,135 @@ def test_handler_allow_mode_respects_format_permission():
         mock_prep.assert_called_once_with(
             "/repo", amend=False, regenerate=False, run_format=False
         )
+
+
+def test_handler_propose_commit_inline_interaction():
+    import vim
+
+    chat_buf = MockBuffer(["Welcome"], number=20, name="[20] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "20"
+    h = chat.ChatChannelHandler("20", buffer=chat_buf)
+    chat.register_handler("20", h)
+
+    fake_ctx = {
+        "repo_path": "/repo",
+        "diff_to_process": "diff",
+        "diff_stat_output": " a.py | 1 +",
+        "commit_files": ["a.py"],
+        "regenerate": False,
+        "amend": False,
+        "orig_head": "",
+    }
+
+    def cfg_ask_inline(key, **kwargs):
+        if key == "commit-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        # 1. Ask mode + inline + user denies ('n') -> refusal sent, no prepare_commit
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", side_effect=cfg_ask_inline),
+            patch("vimini.util.get_git_repo_root", return_value="/repo"),
+            patch("vimini.commit.prepare_commit") as mock_prep,
+            patch("vimini.chat.send_agent_approval") as mock_approve,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "Auto commit",
+                    "body": "Body",
+                    "user_initiated": False,
+                }
+            )
+            assert h.pending_request is not None
+            assert "[Action Required]" in chat_buf.name
+            assert any(
+                line.startswith("Agent Request: ") and "Auto commit" in line
+                for line in chat_buf
+            )
+            mock_prep.assert_not_called()
+            mock_approve.assert_not_called()
+
+            chat._handle_inline_response(20, "n")
+            mock_prep.assert_not_called()
+            mock_approve.assert_called_once()
+            assert mock_approve.call_args[0][0] is False
+            assert any("Denied (Commit)." in line for line in chat_buf)
+
+        # 2. Ask mode + inline + user approves ('y') -> prepares and opens commit buffer
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch("vimini.chat.get_project_config", side_effect=cfg_ask_inline),
+            patch("vimini.util.get_git_repo_root", return_value="/repo"),
+            patch(
+                "vimini.commit.prepare_commit", return_value=(dict(fake_ctx), None)
+            ) as mock_prep,
+            patch("vimini.commit.open_commit_buffer") as mock_open_buf,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "Auto commit",
+                    "body": "Body",
+                    "user_initiated": False,
+                }
+            )
+            chat._handle_inline_response(20, "y")
+            mock_prep.assert_called_once_with("/repo", amend=False, regenerate=False)
+            mock_open_buf.assert_called_once()
+            assert any("Allowed (Commit)." in line for line in chat_buf)
+
+        # 3. Allow mode + format-permission=Ask + inline -> inline format prompt
+        format_cfg = {"type": "simple", "command": "ruff format ."}
+
+        def cfg_allow_fmt_ask_inline(key, **kwargs):
+            if key == "commit-permission":
+                return "Allow"
+            if key == "format-permission":
+                return "Ask"
+            if key == "chat-interaction":
+                return "inline"
+            return kwargs.get("default")
+
+        with (
+            patch.object(vim, "buffers", [chat_buf]),
+            patch.object(vim.current, "buffer", chat_buf),
+            patch.object(vim, "command"),
+            patch(
+                "vimini.chat.get_project_config", side_effect=cfg_allow_fmt_ask_inline
+            ),
+            patch("vimini.chat.get_project_tool_config", return_value=format_cfg),
+            patch("vimini.util.get_git_repo_root", return_value="/repo"),
+            patch(
+                "vimini.commit.prepare_commit", return_value=(dict(fake_ctx), None)
+            ) as mock_prep,
+            patch("vimini.commit.open_commit_buffer") as mock_open_buf,
+        ):
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "propose_commit",
+                    "subject": "Formatted commit",
+                    "user_initiated": False,
+                }
+            )
+            assert h.pending_request is not None
+            mock_prep.assert_not_called()
+            chat._handle_inline_response(20, "n")
+            mock_prep.assert_called_once_with(
+                "/repo", amend=False, regenerate=False, run_format=False
+            )
+            mock_open_buf.assert_called_once()
+            assert any("Denied (Format)." in line for line in chat_buf)
+    finally:
+        chat.unregister_handler("20")

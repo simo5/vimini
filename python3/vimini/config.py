@@ -13,8 +13,11 @@ from vimini.common.util import (
     get_project_name,
 )
 from vimini.common.config import (
+    CHAT_INTERACTION_CHOICES,
+    DEFAULT_CHAT_INTERACTION,
     MIN_ANTHROPIC_THINKING_BUDGET_TOKENS,
     get_default_backend,
+    get_global_chat_interaction,
     get_global_config,
     get_global_config_path,
     parse_positive_int,
@@ -155,6 +158,22 @@ def _draw_global_config_listing(config_data, config_path=None):
         ("global", "default_backend"),
     )
     _add_mapped_line(lines, line_map, "    # Default model backend used at startup")
+    raw_chat_interaction = config_data.get("chat_interaction")
+    if raw_chat_interaction:
+        chat_interaction_disp = str(raw_chat_interaction)
+    else:
+        chat_interaction_disp = f"{DEFAULT_CHAT_INTERACTION} (default)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  chat_interaction = {chat_interaction_disp}",
+        ("global", "chat_interaction"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Chat interaction mode for ViminiChat requests (Pop-up or inline)",
+    )
     if "active_backend" in config_data:
         active_backend = config_data.get("active_backend", "")
         _add_mapped_line(
@@ -180,6 +199,7 @@ def _draw_global_config_listing(config_data, config_path=None):
         ("service_color", "Color for agent service/tool execution notices"),
         ("error_color", "Color for error messages"),
         ("prompt_hint_color", "Color for prompt buffer hints"),
+        ("agent_request_color", "Color for inline ViminiChat agent requests"),
     ]
     for field, desc in ui_fields:
         val = ui_cfg.get(field)
@@ -385,6 +405,21 @@ def edit_global_config_option():
                 )
             return
 
+        if kind == "global" and target[1] == "chat_interaction":
+            current = get_global_chat_interaction(_VIMINI_PENDING_GLOBAL_CONFIG)
+            idx = -1
+            for i, c in enumerate(CHAT_INTERACTION_CHOICES):
+                if current.lower() == c.lower():
+                    idx = i
+                    break
+            next_val = CHAT_INTERACTION_CHOICES[
+                (idx + 1) % len(CHAT_INTERACTION_CHOICES)
+            ]
+            _VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] = next_val
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(f"Set 'chat_interaction' to '{next_val}'.")
+            return
+
         if kind == "global" and target[1] == "active_backend":
             util.display_message(
                 "active_backend is deprecated and ignored; press 'd' to delete it."
@@ -523,46 +558,14 @@ def prompt_delete_backend_dialog(backend_name):
         "---",
         "Confirm deletion? [y/n]",
     ]
-    popup_options = {
-        "title": " Delete Backend ",
-        "line": 0,
-        "col": 0,
-        "minwidth": 40,
-        "maxwidth": 80,
-        "padding": [1, 2, 1, 2],
-        "border": [1, 1, 1, 1],
-        "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-        "close": "none",
-        "zindex": 200,
-    }
-
-    confirmed = False
     try:
-        popup_id = vim.eval(
-            f"popup_create({json.dumps(popup_content)}, {popup_options})"
+        answer = util.prompt_popup_choice(
+            popup_content, title=" Delete Backend ", valid_keys=("y", "n")
         )
-        vim.command("redraw!")
-        try:
-            answer_code = vim.eval("getchar()")
-            try:
-                answer_char = chr(int(answer_code))
-            except (ValueError, TypeError):
-                answer_char = str(answer_code) if answer_code else ""
-            if answer_char.lower() == "y":
-                confirmed = True
-        finally:
-            try:
-                p_id = int(popup_id)
-            except (ValueError, TypeError):
-                p_id = 1
-            if p_id > 0:
-                vim.eval(f"popup_close({p_id})")
-                vim.command("redraw!")
+        return answer == "y"
     except Exception as e:
         util.log_info(f"Popup creation failed: {e}")
-        confirmed = False
-
-    return confirmed
+        return False
 
 
 def delete_or_clear_global_config_option():
@@ -616,6 +619,12 @@ def delete_or_clear_global_config_option():
             _VIMINI_PENDING_GLOBAL_CONFIG.pop("active_backend", None)
             _refresh_global_config_buffer(win, line_num, col)
             util.display_message("Deleted 'active_backend' from configuration.")
+        elif kind == "global" and target[1] == "chat_interaction":
+            _VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] = DEFAULT_CHAT_INTERACTION
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(
+                f"Reset 'chat_interaction' to default ('{DEFAULT_CHAT_INTERACTION}')."
+            )
         else:
             util.display_message(
                 "default_backend cannot be cleared; select another backend instead."
@@ -829,38 +838,12 @@ def prompt_reset_config_dialog(reason=None):
     popup_content.extend(
         ["Reset and generate a new config?", "", "---", "Reset configuration? [y/n]"]
     )
-
-    popup_options = {
-        "title": " Reset Configuration ",
-        "line": 0,
-        "col": 0,
-        "minwidth": 40,
-        "maxwidth": 80,
-        "padding": [1, 2, 1, 2],
-        "border": [1, 1, 1, 1],
-        "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-        "close": "none",
-        "zindex": 200,
-    }
-
     confirmed = False
     try:
-        popup_id = vim.eval(
-            f"popup_create({json.dumps(popup_content)}, {popup_options})"
+        answer = util.prompt_popup_choice(
+            popup_content, title=" Reset Configuration ", valid_keys=("y", "n")
         )
-        vim.command("redraw!")
-        try:
-            answer_code = vim.eval("getchar()")
-            try:
-                answer_char = chr(int(answer_code))
-            except (ValueError, TypeError):
-                answer_char = str(answer_code) if answer_code else ""
-            if answer_char.lower() == "y":
-                confirmed = True
-        finally:
-            if int(popup_id) > 0:
-                vim.eval(f"popup_close({popup_id})")
-                vim.command("redraw!")
+        confirmed = answer == "y"
     except Exception as e:
         util.log_info(f"Popup creation failed, falling back to confirm dialog: {e}")
         try:
@@ -1535,40 +1518,12 @@ def confirm_global_config():
             "---",
             "Accept changes? [y/n]",
         ]
-        popup_options = {
-            "title": " Confirm Configuration ",
-            "line": 0,
-            "col": 0,
-            "minwidth": 40,
-            "maxwidth": 80,
-            "padding": [1, 2, 1, 2],
-            "border": [1, 1, 1, 1],
-            "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-            "close": "none",
-            "zindex": 200,
-        }
         confirmed = False
         try:
-            popup_id = vim.eval(
-                f"popup_create({json.dumps(popup_content)}, {popup_options})"
+            answer = util.prompt_popup_choice(
+                popup_content, title=" Confirm Configuration ", valid_keys=("y", "n")
             )
-            vim.command("redraw!")
-            try:
-                answer_code = vim.eval("getchar()")
-                try:
-                    answer_char = chr(int(answer_code))
-                except (ValueError, TypeError):
-                    answer_char = str(answer_code) if answer_code else ""
-                if answer_char.lower() == "y":
-                    confirmed = True
-            finally:
-                try:
-                    p_id = int(popup_id)
-                except (ValueError, TypeError):
-                    p_id = 1
-                if p_id > 0:
-                    vim.eval(f"popup_close({p_id})")
-                    vim.command("redraw!")
+            confirmed = answer == "y"
         except Exception as e:
             util.log_info(f"Popup creation failed: {e}")
             confirmed = False
@@ -1704,34 +1659,14 @@ def confirm_project_config():
 
         popup_content.extend(["", "---", "Accept changes? [y/n]"])
 
-        popup_options = {
-            "title": " Confirm Configuration ",
-            "line": 0,
-            "col": 0,
-            "minwidth": 40,
-            "maxwidth": 80,
-            "padding": [1, 2, 1, 2],
-            "border": [1, 1, 1, 1],
-            "borderchars": ["─", "│", "─", "│", "╭", "╮", "╯", "╰"],
-            "close": "none",
-            "zindex": 200,
-        }
-        popup_id = vim.eval(
-            f"popup_create({json.dumps(popup_content)}, {popup_options})"
-        )
-        vim.command("redraw!")
-
         confirmed = False
         try:
-            answer_code = vim.eval("getchar()")
-            answer_char = chr(int(answer_code))
-            if answer_char.lower() == "y":
-                confirmed = True
+            answer = util.prompt_popup_choice(
+                popup_content, title=" Confirm Configuration ", valid_keys=("y", "n")
+            )
+            confirmed = answer == "y"
         except (vim.error, ValueError, TypeError):
             pass
-        finally:
-            vim.eval(f"popup_close({popup_id})")
-            vim.command("redraw!")
 
         if confirmed:
             try:
