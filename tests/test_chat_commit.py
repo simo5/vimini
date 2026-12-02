@@ -654,6 +654,7 @@ def test_handle_propose_commit_uses_vimini_project_root():
             return_value=({"repo_path": "/custom/repo/root"}, None),
         ) as mock_prep,
         patch("vimini.commit.open_commit_buffer"),
+        patch("vimini.chat.notify_chat_user"),
     ):
         h.handle_response(
             {
@@ -682,6 +683,7 @@ def test_handle_propose_commit_handles_bytes_vimini_project_root():
             return_value=({"repo_path": "/bytes/repo/root"}, None),
         ) as mock_prep,
         patch("vimini.commit.open_commit_buffer"),
+        patch("vimini.chat.notify_chat_user"),
     ):
         h.handle_response(
             {
@@ -745,6 +747,7 @@ def test_handler_propose_commit_ask_and_allow_modes():
             "vimini.commit.prepare_commit", return_value=(fake_ctx, None)
         ) as mock_prep,
         patch("vimini.commit.open_commit_buffer") as mock_open_buf,
+        patch("vimini.chat.notify_chat_user"),
     ):
         h.handle_response(
             {
@@ -1125,6 +1128,7 @@ def test_handler_allow_mode_respects_format_permission():
             "vimini.commit.prepare_commit", return_value=(fake_ctx, None)
         ) as mock_prep,
         patch("vimini.commit.open_commit_buffer"),
+        patch("vimini.chat.notify_chat_user"),
     ):
         h.handle_response(
             {
@@ -1157,6 +1161,7 @@ def test_handler_allow_mode_respects_format_permission():
             "vimini.commit.prepare_commit", return_value=(fake_ctx, None)
         ) as mock_prep,
         patch("vimini.commit.open_commit_buffer"),
+        patch("vimini.chat.notify_chat_user"),
     ):
         h.handle_response(
             {
@@ -1166,7 +1171,9 @@ def test_handler_allow_mode_respects_format_permission():
                 "user_initiated": False,
             }
         )
-        mock_ask.assert_called_once_with("fmt1", "fix_format", "ruff format .")
+        mock_ask.assert_called_once_with(
+            "fmt1", "fix_format", "ruff format .", project_root="/repo"
+        )
         mock_prep.assert_called_once_with(
             "/repo", amend=False, regenerate=False, run_format=False
         )
@@ -1207,6 +1214,7 @@ def test_handler_propose_commit_inline_interaction():
             patch("vimini.util.get_git_repo_root", return_value="/repo"),
             patch("vimini.commit.prepare_commit") as mock_prep,
             patch("vimini.chat.send_agent_approval") as mock_approve,
+            patch("vimini.chat.notify_chat_user"),
         ):
             h.handle_response(
                 {
@@ -1243,6 +1251,7 @@ def test_handler_propose_commit_inline_interaction():
                 "vimini.commit.prepare_commit", return_value=(dict(fake_ctx), None)
             ) as mock_prep,
             patch("vimini.commit.open_commit_buffer") as mock_open_buf,
+            patch("vimini.chat.notify_chat_user"),
         ):
             h.handle_response(
                 {
@@ -1283,6 +1292,7 @@ def test_handler_propose_commit_inline_interaction():
                 "vimini.commit.prepare_commit", return_value=(dict(fake_ctx), None)
             ) as mock_prep,
             patch("vimini.commit.open_commit_buffer") as mock_open_buf,
+            patch("vimini.chat.notify_chat_user"),
         ):
             h.handle_response(
                 {

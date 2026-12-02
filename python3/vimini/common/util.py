@@ -97,6 +97,13 @@ PROJECT_CONFIG_SCHEMA = {
         "type": "choice",
         "choices": ["Global Default", "Pop-up", "inline"],
     },
+    "chat-notification": {
+        "label": "Chat Notification",
+        "description": "Notification when ViminiChat requires user action (Global Default, Off, Terminal Bell, or aplay)",
+        "default": "Global Default",
+        "type": "choice",
+        "choices": ["Global Default", "Off", "Terminal Bell", "aplay"],
+    },
 }
 
 

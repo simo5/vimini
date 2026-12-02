@@ -203,6 +203,7 @@ def test_client_sanitizes_subject_in_chat_buffer_line():
         patch("vimini.util.get_git_repo_root", return_value="/repo"),
         patch("vimini.commit.prepare_commit", return_value=(fake_ctx, None)),
         patch("vimini.commit.open_commit_buffer") as mock_open,
+        patch("vimini.chat.notify_chat_user"),
     ):
         h.handle_response(
             {
@@ -232,7 +233,10 @@ def test_request_tool_permission_flattens_subject_in_popup():
             return ord("n")
         return 0
 
-    with patch.object(vim, "eval", side_effect=fake_eval) as mock_eval:
+    with (
+        patch.object(vim, "eval", side_effect=fake_eval) as mock_eval,
+        patch("vimini.chat.notify_chat_user"),
+    ):
         chat._request_tool_permission("1", "propose_commit", INJECTED_SUBJECT)
 
     popup_expr = mock_eval.call_args_list[0][0][0]
@@ -252,7 +256,10 @@ def test_request_tool_permission_flattens_command_in_popup():
             return ord("n")
         return 0
 
-    with patch.object(vim, "eval", side_effect=fake_eval) as mock_eval:
+    with (
+        patch.object(vim, "eval", side_effect=fake_eval) as mock_eval,
+        patch("vimini.chat.notify_chat_user"),
+    ):
         chat._request_tool_permission("1", "test_code", "pytest -v\nrm -rf /")
 
     popup_expr = mock_eval.call_args_list[0][0][0]
@@ -282,6 +289,7 @@ def test_inline_tool_permission_sanitizes_command():
             patch.object(vim.current, "buffer", chat_buf),
             patch.object(vim, "command"),
             patch("vimini.chat.get_project_config", side_effect=fake_project_config),
+            patch("vimini.chat.notify_chat_user"),
         ):
             h.handle_response(
                 {

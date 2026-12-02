@@ -135,7 +135,7 @@ customizations.
     ```
 
 9.  **Project Configuration (`ViminiConfig`)**:
-    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), and the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
+    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`), and per-project `ViminiChat` interaction and notification overrides (`chat-interaction`: `Global Default`, `Pop-up`, or `inline`; `chat-notification`: `Global Default`, `Off`, `Terminal Bell`, or `aplay`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
     ```json
     {
       "version": "0.1",
@@ -146,7 +146,9 @@ customizations.
         "commit-permission": "User-Only",
         "compilation-needed": false,
         "worktree": "~/.var/vimini/worktree",
-        "commit-trailer": "Assisted-by: {model}"
+        "commit-trailer": "Assisted-by: {model}",
+        "chat-interaction": "Global Default",
+        "chat-notification": "Global Default"
       },
       "files": []
     }
@@ -163,6 +165,8 @@ customizations.
     ```json
     {
       "default_backend": "Gemini",
+      "chat_interaction": "Pop-up",
+      "chat_notification": "Off",
       "backends": {
         "Gemini": {
           "api": "genai",
@@ -176,7 +180,8 @@ customizations.
         "waiting_color": "Green",
         "service_color": "Green",
         "error_color": "Red",
-        "prompt_hint_color": "Green"
+        "prompt_hint_color": "Green",
+        "agent_request_color": "Red"
       }
     }
     ```
@@ -195,9 +200,9 @@ Opens an interactive configuration editor in a new split window to configure glo
 
 **How to use the global configuration manager:**
 *   Move the cursor to any configuration option or backend line.
-*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`).
+*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `chat_interaction` or `chat_notification`, cycles through available choices (`Pop-up`/`inline` and `Off`/`Terminal Bell`/`aplay`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
 *   **`a`**: Adds a new backend and prompts for API type, default model, API key file, and base URL for OpenAI-compatible or Anthropic backends.
-*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets a UI preference back to default. The last backend cannot be deleted.
+*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `chat_interaction`, `chat_notification`, or a UI preference back to default. The last backend cannot be deleted.
 *   **`r`**: Resets all global configuration options to their last saved state.
 *   **`q`**: Closes the configuration window. If modifications were made, a confirmation prompt asks whether to save changes permanently to `~/.var/vimini/config.json`.
 
