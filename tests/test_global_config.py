@@ -14,10 +14,12 @@ from vimini.common.config import (
     DEFAULT_GEMINI_KEY_FILE,
     DEFAULT_CHAT_INTERACTION,
     DEFAULT_CHAT_NOTIFICATION,
+    DEFAULT_MANAGE_TERMINAL_TITLE,
     DEFAULT_UI_CONFIG,
     create_default_global_config,
     get_global_chat_interaction,
     get_global_chat_notification,
+    get_global_manage_terminal_title,
     normalize_global_config_base_urls,
     strip_api_version,
     validate_global_config,
@@ -38,6 +40,7 @@ def test_create_default_global_config():
     assert cfg["default_backend"] == DEFAULT_BACKEND
     assert cfg["chat_interaction"] == DEFAULT_CHAT_INTERACTION
     assert cfg["chat_notification"] == DEFAULT_CHAT_NOTIFICATION
+    assert cfg["manage_terminal_title"] is DEFAULT_MANAGE_TERMINAL_TITLE
     assert "active_backend" not in cfg
     assert DEFAULT_BACKEND in cfg["backends"]
     assert "ui" in cfg
@@ -658,3 +661,36 @@ def test_chat_notification_validation_and_getter():
         ValueError, match="Global configuration 'chat_notification' must be a string"
     ):
         validate_global_config(dict(base, chat_notification=42))
+
+
+def test_manage_terminal_title_validation_and_getter():
+    base = {
+        "default_backend": "Gemini",
+        "backends": {"Gemini": {"api": "genai", "api_key_file": "~/.token"}},
+    }
+
+    assert get_global_manage_terminal_title(base) is False
+
+    cfg_true = dict(base, manage_terminal_title=True)
+    validate_global_config(cfg_true)
+    assert cfg_true["manage_terminal_title"] is True
+    assert get_global_manage_terminal_title(cfg_true) is True
+
+    cfg_on = dict(base, manage_terminal_title="On")
+    validate_global_config(cfg_on)
+    assert cfg_on["manage_terminal_title"] is True
+    assert get_global_manage_terminal_title(cfg_on) is True
+
+    cfg_off = dict(base, manage_terminal_title="off")
+    validate_global_config(cfg_off)
+    assert cfg_off["manage_terminal_title"] is False
+    assert get_global_manage_terminal_title(cfg_off) is False
+
+    with pytest.raises(
+        ValueError,
+        match="Global configuration 'manage_terminal_title' must be a boolean",
+    ):
+        validate_global_config(dict(base, manage_terminal_title="maybe"))
+
+    with pytest.raises(ValueError, match="must be a boolean"):
+        validate_global_config(dict(base, manage_terminal_title=123))

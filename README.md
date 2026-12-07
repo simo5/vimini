@@ -167,6 +167,7 @@ customizations.
       "default_backend": "Gemini",
       "chat_interaction": "Pop-up",
       "chat_notification": "Off",
+      "manage_terminal_title": false,
       "backends": {
         "Gemini": {
           "api": "genai",
@@ -194,15 +195,18 @@ customizations.
     this global configuration file and never receives API key paths through
     runtime setup messages. You can also edit this file interactively from Vim with `:ViminiGlobalConfig`.
 
+    **Manage Terminal Title (`manage_terminal_title`, default `false`):**
+    When enabled and Vim is started inside a project root (a git repository), Vimini manages the terminal title via Vim's `'title'`/`'titlestring'` options using `"Project-Name: File-name"` for regular files and short labels (e.g. `"Project-Name: Chat"`, `"Project-Name: Patch"`, `"Project-Name: Commit"`) for Vimini buffers. Outside a project root (e.g. `/etc`), Vimini leaves your existing terminal/Vim title settings untouched. When a chat notification fires, a red exclamation mark (`❗ `) is prepended to the title and automatically cleared once a dialog is answered, or when a newly opened notification buffer receives focus (or any keypress if it opened with focus).
+
 ### `:ViminiGlobalConfig`
 
 Opens an interactive configuration editor in a new split window to configure global Vimini settings and model provider backends stored in `~/.var/vimini/config.json`.
 
 **How to use the global configuration manager:**
 *   Move the cursor to any configuration option or backend line.
-*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `chat_interaction` or `chat_notification`, cycles through available choices (`Pop-up`/`inline` and `Off`/`Terminal Bell`/`aplay`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
+*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `chat_interaction`, `chat_notification`, or `manage_terminal_title`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
 *   **`a`**: Adds a new backend and prompts for API type, default model, API key file, and base URL for OpenAI-compatible or Anthropic backends.
-*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `chat_interaction`, `chat_notification`, or a UI preference back to default. The last backend cannot be deleted.
+*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `chat_interaction`, `chat_notification`, `manage_terminal_title`, or a UI preference back to default. The last backend cannot be deleted.
 *   **`r`**: Resets all global configuration options to their last saved state.
 *   **`q`**: Closes the configuration window. If modifications were made, a confirmation prompt asks whether to save changes permanently to `~/.var/vimini/config.json`.
 

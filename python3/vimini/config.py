@@ -3,7 +3,7 @@ import os
 import json
 import tempfile
 import copy
-from . import util
+from . import title, util
 from vimini.common.util import (
     PROJECT_CONFIG_SCHEMA,
     load_project_data,
@@ -17,11 +17,13 @@ from vimini.common.config import (
     DEFAULT_CHAT_INTERACTION,
     CHAT_NOTIFICATION_CHOICES,
     DEFAULT_CHAT_NOTIFICATION,
+    DEFAULT_MANAGE_TERMINAL_TITLE,
     MIN_ANTHROPIC_THINKING_BUDGET_TOKENS,
     get_default_backend,
     get_global_chat_interaction,
     get_global_chat_notification,
     get_global_config,
+    get_global_manage_terminal_title,
     get_global_config_path,
     parse_positive_int,
     save_global_config,
@@ -192,6 +194,24 @@ def _draw_global_config_listing(config_data, config_path=None):
         lines,
         line_map,
         "    # Notification when ViminiChat requires user action (Off, Terminal Bell, or aplay)",
+    )
+    raw_manage_title = config_data.get("manage_terminal_title")
+    if raw_manage_title is not None:
+        manage_title_disp = (
+            "On" if get_global_manage_terminal_title(config_data) else "Off"
+        )
+    else:
+        manage_title_disp = "Off (default)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  manage_terminal_title = {manage_title_disp}",
+        ("global", "manage_terminal_title"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Manage Terminal Title when inside a project (On or Off)",
     )
     if "active_backend" in config_data:
         active_backend = config_data.get("active_backend", "")
@@ -369,6 +389,7 @@ def global_config_command():
         except Exception:
             pass
         buf.vars["vimini_global_config_path"] = config_path
+        title.update_title(buf)
 
         _set_global_config_syntax()
         vim.command(
@@ -452,6 +473,15 @@ def edit_global_config_option():
             _VIMINI_PENDING_GLOBAL_CONFIG["chat_notification"] = next_val
             _refresh_global_config_buffer(win, line_num, col)
             util.display_message(f"Set 'chat_notification' to '{next_val}'.")
+            return
+
+        if kind == "global" and target[1] == "manage_terminal_title":
+            current = get_global_manage_terminal_title(_VIMINI_PENDING_GLOBAL_CONFIG)
+            next_val = not current
+            _VIMINI_PENDING_GLOBAL_CONFIG["manage_terminal_title"] = next_val
+            _refresh_global_config_buffer(win, line_num, col)
+            disp = "On" if next_val else "Off"
+            util.display_message(f"Set 'manage_terminal_title' to '{disp}'.")
             return
 
         if kind == "global" and target[1] == "active_backend":
@@ -667,6 +697,12 @@ def delete_or_clear_global_config_option():
             util.display_message(
                 f"Reset 'chat_notification' to default ('{DEFAULT_CHAT_NOTIFICATION}')."
             )
+        elif kind == "global" and target[1] == "manage_terminal_title":
+            _VIMINI_PENDING_GLOBAL_CONFIG["manage_terminal_title"] = (
+                DEFAULT_MANAGE_TERMINAL_TITLE
+            )
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message("Reset 'manage_terminal_title' to default ('Off').")
         else:
             util.display_message(
                 "default_backend cannot be cleared; select another backend instead."
@@ -970,6 +1006,7 @@ def config_command():
             pass
         buf.vars["vimini_config_root"] = project_root
         buf.vars["vimini_config_name"] = project_name
+        title.update_title(buf)
 
         # Syntax highlights
         vim.command("syntax match ViminiConfigKey '^\\s*[a-zA-Z0-9_-]\\+\\ze\\s*='")
@@ -1246,6 +1283,7 @@ def edit_config_as_json():
         json_buf.vars["vimini_config_key"] = key
         json_buf.vars["vimini_config_tmp_file"] = tmp_filename
         json_buf.vars["vimini_config_buf_nr"] = int(config_buf_nr)
+        title.update_title(json_buf)
         vim.command("syntax match Comment '^\\s*#.*$'")
         vim.command(
             "autocmd BufWritePost <buffer> py3 from vimini.config import finalize_json_config; finalize_json_config(is_wipeout=False)"
@@ -1452,6 +1490,7 @@ def reopen_json_editor():
         json_buf.vars["vimini_config_key"] = key
         json_buf.vars["vimini_config_tmp_file"] = tmp_filename
         json_buf.vars["vimini_config_buf_nr"] = int(config_buf_nr)
+        title.update_title(json_buf)
         vim.command("syntax match Comment '^\\s*#.*$'")
         vim.command(
             "autocmd BufWritePost <buffer> py3 from vimini.config import finalize_json_config; finalize_json_config(is_wipeout=False)"
@@ -1532,6 +1571,7 @@ def _apply_saved_global_config_runtime(config_data):
         if backend_name and backend_name in backends:
             main.apply_backend_config(config_data, backend_name)
         util.setup_highlights(config_data)
+        title.configure_from_global_config(config_data)
     except Exception as e:
         util.log_info(f"Failed to apply saved global config at runtime: {e}")
 

@@ -686,6 +686,12 @@ def open_commit_buffer(
         "autocmd BufWipeout <buffer> py3 from vimini.commit import finalize_commit; finalize_commit()"
     )
 
+    try:
+        from vimini import title
+
+        title.update_title()
+    except Exception:
+        pass
     if regenerate and not amend:
         review_msg = "Review the commit message. Save and close the buffer to commit, or close without saving to abort."
     else:

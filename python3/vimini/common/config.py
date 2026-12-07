@@ -23,6 +23,8 @@ DEFAULT_CHAT_INTERACTION = "Pop-up"
 CHAT_NOTIFICATION_CHOICES = ("Off", "Terminal Bell", "aplay")
 DEFAULT_CHAT_NOTIFICATION = "Off"
 
+DEFAULT_MANAGE_TERMINAL_TITLE = False
+
 DEFAULT_UI_CONFIG = {
     "thinking_color": "DarkGray",
     "prompt_color": "DarkBlue",
@@ -177,6 +179,24 @@ def normalize_chat_notification(value):
     )
 
 
+def normalize_manage_terminal_title(value):
+    """
+    Normalizes manage_terminal_title to a boolean (True/False), or returns None
+    if value is None. Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in ("on", "true", "yes", "1"):
+            return True
+        if stripped in ("off", "false", "no", "0"):
+            return False
+    raise ValueError("Global configuration 'manage_terminal_title' must be a boolean")
+
+
 def create_default_global_config(default_model=None, api_key_file=None):
     """
     Generates a default v1 configuration dictionary.
@@ -185,6 +205,7 @@ def create_default_global_config(default_model=None, api_key_file=None):
         "default_backend": DEFAULT_BACKEND,
         "chat_interaction": DEFAULT_CHAT_INTERACTION,
         "chat_notification": DEFAULT_CHAT_NOTIFICATION,
+        "manage_terminal_title": DEFAULT_MANAGE_TERMINAL_TITLE,
         "backends": {
             DEFAULT_BACKEND: {
                 "api": "genai",
@@ -314,6 +335,13 @@ def validate_global_config(config):
     if "chat_notification" in config and config["chat_notification"] is not None:
         config["chat_notification"] = normalize_chat_notification(
             config["chat_notification"]
+        )
+    if (
+        "manage_terminal_title" in config
+        and config["manage_terminal_title"] is not None
+    ):
+        config["manage_terminal_title"] = normalize_manage_terminal_title(
+            config["manage_terminal_title"]
         )
     return config
 
@@ -488,6 +516,28 @@ def get_global_chat_notification(config=None):
             except ValueError:
                 pass
     return DEFAULT_CHAT_NOTIFICATION
+
+
+def get_global_manage_terminal_title(config=None):
+    """
+    Returns whether Vimini should manage the terminal title (bool),
+    defaulting to DEFAULT_MANAGE_TERMINAL_TITLE (False).
+    """
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_MANAGE_TERMINAL_TITLE
+    if isinstance(config, dict):
+        val = config.get("manage_terminal_title")
+        if val is not None:
+            try:
+                normalized = normalize_manage_terminal_title(val)
+                if normalized is not None:
+                    return normalized
+            except ValueError:
+                pass
+    return DEFAULT_MANAGE_TERMINAL_TITLE
 
 
 def get_default_backend_config(config):
