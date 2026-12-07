@@ -2,7 +2,7 @@ import vim
 import json
 import subprocess
 import os
-from vimini import util, context, commit
+from vimini import util, context, commit, title
 from vimini.handler import (
     StreamBufferHandler,
     register_handler,
@@ -262,6 +262,7 @@ def _open_prompt_window(req_id, commit_mode=False):
         prompt_buf.vars["vimini_prompt_req_id"] = req_id
         prompt_buf.vars["vimini_submitting"] = False
         prompt_buf.vars["vimini_is_commit_prompt"] = 1 if commit_mode else 0
+        title.update_title(prompt_buf)
 
         if chat_buf:
             chat_buf.vars["vimini_prompt_buf_num"] = prompt_buf_num
@@ -613,6 +614,7 @@ def _open_denial_prompt_window(req_id, denial_type="patch"):
         prompt_buf.vars["vimini_is_denial_prompt"] = 1
         prompt_buf.vars["vimini_denial_type"] = denial_type
         prompt_buf.vars["vimini_denial_handled"] = 0
+        title.update_title(prompt_buf)
 
         chat_buf.vars["vimini_prompt_buf_num"] = prompt_buf_num
 
@@ -893,6 +895,7 @@ def _open_patch_buffer(temp_file, req_id, project_root=None):
         )
         vim.command("redraw!")
         notify_chat_user(get_chat_notification_mode(project_root))
+        title.set_buffer_notification(buffer.number)
     except Exception as e:
         util.log_info(f"Error creating patch buffer: {e}")
         send_agent_approval(
@@ -1060,6 +1063,7 @@ def _handle_inline_response(buf_num, key):
         handler.pending_request = None
         _remove_inline_key_mappings(buffer.number, pending.get("mapped_keys", []))
         _set_waiting(buffer, True)
+        title.clear_dialog_notification(pending.get("notify_key"))
         value = pending["valid_keys"][norm_key]
         on_answer = pending.get("on_answer")
         if callable(on_answer):
@@ -1104,24 +1108,31 @@ def _request_tool_permission(req_id, tool, cmd=None, project_root=None):
         popup_content.extend(["", "---", "Allow execution? [y/n]"])
 
     notify_chat_user(get_chat_notification_mode(project_root))
+    notify_key = ("popup", str(req_id), object())
+    title.set_dialog_notification(notify_key)
 
     confirmed = False
     try:
-        answer = util.prompt_popup_choice(
-            popup_content,
-            title=f" Confirm {tool_label} Execution ",
-            valid_keys=("y", "n"),
-        )
-        confirmed = answer == "y"
-    except Exception as e:
-        util.log_info(f"Popup creation failed, falling back to confirm: {e}")
         try:
-            prompt_msg = f"Allow agent to execute {tool_label} command ({cmd or tool})?"
-            res = vim.eval(f"confirm('{prompt_msg}', \"&Yes\\n&No\", 2)")
-            confirmed = int(res) == 1
-        except Exception as e2:
-            util.log_info(f"Fallback confirm failed: {e2}")
-            confirmed = False
+            answer = util.prompt_popup_choice(
+                popup_content,
+                title=f" Confirm {tool_label} Execution ",
+                valid_keys=("y", "n"),
+            )
+            confirmed = answer == "y"
+        except Exception as e:
+            util.log_info(f"Popup creation failed, falling back to confirm: {e}")
+            try:
+                prompt_msg = (
+                    f"Allow agent to execute {tool_label} command ({cmd or tool})?"
+                )
+                res = vim.eval(f"confirm('{prompt_msg}', \"&Yes\\n&No\", 2)")
+                confirmed = int(res) == 1
+            except Exception as e2:
+                util.log_info(f"Fallback confirm failed: {e2}")
+                confirmed = False
+    finally:
+        title.clear_dialog_notification(notify_key)
 
     return confirmed
 
@@ -1153,6 +1164,7 @@ class ChatChannelHandler(StreamBufferHandler):
         pending = self.pending_request
         self.pending_request = None
         if pending:
+            title.clear_dialog_notification(pending.get("notify_key"))
             buf = buffer if buffer is not None else self.get_buffer()
             if buf is not None:
                 _remove_inline_key_mappings(buf.number, pending.get("mapped_keys", []))
@@ -1180,14 +1192,17 @@ class ChatChannelHandler(StreamBufferHandler):
         mapped_keys = _install_inline_key_mappings(
             buffer.number, normalized_keys.keys()
         )
+        notify_key = ("inline", str(self.req_id), object())
         self.pending_request = {
             "valid_keys": normalized_keys,
             "mapped_keys": mapped_keys,
             "on_answer": on_answer,
+            "notify_key": notify_key,
         }
         if project_root is None:
             project_root = _get_project_root(buffer)
         notify_chat_user(get_chat_notification_mode(project_root))
+        title.set_dialog_notification(notify_key)
 
     def _has_pending_a_prefix(self, buffer):
         if not buffer:
@@ -1270,6 +1285,23 @@ class ChatChannelHandler(StreamBufferHandler):
                 or _get_project_root(self.get_buffer())
             )
             notify_chat_user(get_chat_notification_mode(notify_root))
+            commit_buf_num = None
+            try:
+                for b in vim.buffers:
+                    try:
+                        if (
+                            _to_str(b.vars.get("vimini_commit_tmp_file", ""))
+                            == tmp_file
+                        ):
+                            commit_buf_num = b.number
+                            break
+                    except Exception:
+                        pass
+                if commit_buf_num is None and vim.current.buffer is not None:
+                    commit_buf_num = vim.current.buffer.number
+            except Exception:
+                commit_buf_num = None
+            title.set_buffer_notification(commit_buf_num)
         except Exception as e:
             commit.revert_commit_prep(commit_ctx)
             util.display_message(f"Error opening commit buffer: {e}", error=True)

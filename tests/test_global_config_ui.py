@@ -48,6 +48,7 @@ def test_draw_global_config_listing_contains_backends():
     assert "default_backend = Gemini" in text
     assert "chat_interaction = Pop-up (default)" in text
     assert "chat_notification = Off (default)" in text
+    assert "manage_terminal_title = Off (default)" in text
     assert "active_backend" not in text
     assert "> UI PREFERENCES" in text
     assert "thinking_color = DarkGray (default)" in text
@@ -58,6 +59,7 @@ def test_draw_global_config_listing_contains_backends():
     assert ("global", "default_backend") in line_map.values()
     assert ("global", "chat_interaction") in line_map.values()
     assert ("global", "chat_notification") in line_map.values()
+    assert ("global", "manage_terminal_title") in line_map.values()
     assert ("backend", "Proxy") in line_map.values()
     assert ("backend_field", "Proxy", "default_model") in line_map.values()
 
@@ -509,3 +511,38 @@ def test_edit_and_reset_global_chat_notification_option():
         config.delete_or_clear_global_config_option()
         assert config._VIMINI_PENDING_GLOBAL_CONFIG["chat_notification"] == "Off"
         mock_msg.assert_called_with("Reset 'chat_notification' to default ('Off').")
+
+
+def test_edit_and_reset_global_manage_terminal_title_option():
+    import vim
+    from vimini import config
+
+    config._VIMINI_PENDING_GLOBAL_CONFIG = _sample_global_config()
+    mock_win = MagicMock()
+    mock_win.cursor = (1, 0)
+    mock_win.buffer = MockBuffer()
+
+    with (
+        patch.object(vim.current, "window", mock_win),
+        patch(
+            "vimini.config._get_global_target_at_cursor",
+            return_value=("global", "manage_terminal_title"),
+        ),
+        patch("vimini.config._refresh_global_config_buffer"),
+        patch("vimini.util.display_message") as mock_msg,
+    ):
+        # Toggle Off -> On
+        config.edit_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["manage_terminal_title"] is True
+        mock_msg.assert_called_with("Set 'manage_terminal_title' to 'On'.")
+
+        # Toggle On -> Off
+        config.edit_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["manage_terminal_title"] is False
+        mock_msg.assert_called_with("Set 'manage_terminal_title' to 'Off'.")
+
+        # Set to True then reset with 'd'
+        config._VIMINI_PENDING_GLOBAL_CONFIG["manage_terminal_title"] = True
+        config.delete_or_clear_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["manage_terminal_title"] is False
+        mock_msg.assert_called_with("Reset 'manage_terminal_title' to default ('Off').")

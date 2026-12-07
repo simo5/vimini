@@ -1,6 +1,6 @@
 import vim
 import os, subprocess, tempfile, re
-from vimini import util, context
+from vimini import util, context, title
 from vimini.handler import StreamBufferHandler, register_handler, unregister_handler
 
 # Global data store keyed by buffer number to exchange data between python calls.
@@ -188,6 +188,7 @@ def code(prompt, verbose=False):
 
     code_buffer.vars["vimini_project_root"] = project_root
     code_buffer.vars["vimini_job_id"] = job_id
+    title.update_title(code_buffer)
 
     handler = CodeChannelHandler(job_id, buffer=code_buffer)
     register_handler(job_id, handler)
@@ -348,6 +349,7 @@ def show_diff():
         vim.command("file Git Diff")
         # Setting filetype to 'diff' helps with syntax highlighting
         vim.command("setlocal buftype=nofile filetype=diff noswapfile")
+        title.update_title()
 
         # The output from git contains ANSI escape codes for color.
         # We place this raw output into the buffer.

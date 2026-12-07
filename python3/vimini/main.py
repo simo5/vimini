@@ -65,6 +65,7 @@ def initialize(api_key_file, model=None, logfile=None, backend=None):
     )
 
     config_error = None
+    loaded_cfg = None
     active_b_cfg = {}
     try:
         cfg = load_global_config(api_key_file=api_key_file)
@@ -79,6 +80,7 @@ def initialize(api_key_file, model=None, logfile=None, backend=None):
             else None
         )
         active_model = _get_backend_default_model(backend, active_b_cfg, DEFAULT_MODEL)
+        loaded_cfg = cfg
     except Exception as e:
         util.log_info(f"Failed to load global config during initialize: {e}")
         config_error = e
@@ -95,6 +97,12 @@ def initialize(api_key_file, model=None, logfile=None, backend=None):
         vim.command(f"let g:vimini_model = {json.dumps(util._MODEL)}")
     except Exception:
         pass
+    try:
+        from vimini import title
+
+        title.initialize_terminal_title(loaded_cfg)
+    except Exception as e:
+        util.log_info(f"Failed to initialize terminal title management: {e}")
     restore_context_files()
     if config_error is not None:
         util.display_message(
