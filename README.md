@@ -3,8 +3,7 @@
 Vimini is a Vim plugin that provides seamless integration with Google's
 Gemini (Generative AI) models, allowing you to interact with AI directly
 from your Vim editor. You can chat, generate code, get code reviews, and
-even receive real-time autocomplete suggestions without leaving your
-coding environment.
+more without leaving your coding environment.
 
 ## Features
 
@@ -15,8 +14,6 @@ coding environment.
     buffer, git history, GitHub PRs, or GitLab MRs.
 *   **Git Integration**: Generate commit messages and view diffs using
     AI.
-*   **Real-time Autocomplete**: Get code suggestions as you type in
-    insert mode.
 *   **List Models**: Easily view all available Gemini models.
 *   **API Key Management**: Configure your Gemini API key securely.
 *   **Live "Thinking" View**: Optionally watch the AI's thought process in
@@ -89,19 +86,7 @@ customizations.
     ```
     This can also be controlled with the `:ViminiThinking` command.
 
-4.  **Autocomplete (`g:vimini_autocomplete`)**:
-    Enable or disable the real-time autocomplete feature. It is disabled
-    by default.
-    ```vim
-    " Enable autocomplete feature
-    let g:vimini_autocomplete = 'on'
-
-    " Disable autocomplete feature (Default)
-    let g:vimini_autocomplete = 'off'
-    ```
-    This can also be controlled with the `:ViminiToggleAutocomplete` command.
-
-5.  **Logging (`g:vimini_logging` and `g:vimini_log_file`)**:
+4.  **Logging (`g:vimini_logging` and `g:vimini_log_file`)**:
     Control whether Vimini logs its activity to a file, which can be
     useful for debugging. Logging is disabled by default.
     ```vim
@@ -113,13 +98,13 @@ customizations.
     ```
     Logging can also be controlled at runtime with the `:ViminiToggleLogging` command.
 
-6.  **Review Max Turns (`g:vimini_review_max_turns`)**:
+5.  **Review Max Turns (`g:vimini_review_max_turns`)**:
     Set the maximum number of tool iterations for review agents. The default is `30`.
     ```vim
     let g:vimini_review_max_turns = 30
     ```
 
-7.  **Default Git Remote (`g:vimini_default_remote`)**:
+6.  **Default Git Remote (`g:vimini_default_remote`)**:
     Set a default git remote to fetch GitHub PRs or GitLab MRs from when using `:ViminiReview` without the `--remote` flag.
     If not configured, Vimini will check available remotes and use `upstream` (preferred for fork workflows), or the
     canonical remote for the current branch, falling back to default branches (`main`/`master`) or `origin`.
@@ -127,14 +112,14 @@ customizations.
     let g:vimini_default_remote = 'gh'
     ```
 
-8.  **Context Files (`g:context_files`)**:
+7.  **Context Files (`g:context_files`)**:
     In addition to all files currently open in Vim buffers, you can specify a list of files to always include as context for AI commands like `:ViminiCode`. This is useful for providing the AI with important project files (like configurations, core utilities, or type definitions) without needing to have them open. Note: The total size of all uploaded context files combined is strictly limited to 1MB; if this limit is exceeded, the largest files will automatically be excluded.
     ```vim
     " Always include these files as context for code generation tasks
     let g:context_files = ['package.json', 'src/main.js', 'src/utils/api.js']
     ```
 
-9.  **Project Configuration (`ViminiConfig`)**:
+8.  **Project Configuration (`ViminiConfig`)**:
     Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`), and per-project `ViminiChat` interaction and notification overrides (`chat-interaction`: `Global Default`, `Pop-up`, or `inline`; `chat-notification`: `Global Default`, `Off`, `Terminal Bell`, or `aplay`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
     ```json
     {
@@ -160,7 +145,7 @@ customizations.
     - `Allow`: The agent may propose commits without a confirmation dialog — Vimini will automatically run the configured `format-command` (when permitted by `format-permission`, rewriting working tree files), stage changes (or amend `HEAD` if requested), and open the interactive commit buffer for user review and finalization.
     - `Deny`: Commits in chat are completely disabled.
 
-10. **Global & Backend Configuration (`~/.var/vimini/config.json`)**:
+9. **Global & Backend Configuration (`~/.var/vimini/config.json`)**:
     Vimini manages global settings and model provider backends in `~/.var/vimini/config.json`. If this file does not exist, Vimini automatically generates a default configuration on startup:
     ```json
     {
@@ -214,7 +199,7 @@ Opens an interactive configuration editor in a new split window to configure glo
 :ViminiGlobalConfig
 ```
 
-11. **Active Backend (`g:vimini_backend`)**:
+10. **Active Backend (`g:vimini_backend`)**:
     Specifies the active backend name matching a key in `~/.var/vimini/config.json`. The default is `'Gemini'`.
     You can switch backends at runtime using the `:ViminiBackend` command.
     ```vim
@@ -431,30 +416,6 @@ You can add an optional `{prompt}` to guide the AI's review. The review will be 
 :ViminiReview --pr 123 --save=./reviews
 ```
 
-### Autocomplete
-
-Vimini can provide real-time, context-aware code completions as you
-type in insert mode. This feature is disabled by default.
-
-> **Note:** The autocomplete command is experimental and still a little buggy and should be enabled with care.
-
-#### `:ViminiToggleAutocomplete [on|off]`
-
-Toggles or sets the real-time autocomplete feature. When enabled, Vimini
-will automatically request a completion after you stop typing in insert
-mode for a short period. The suggestion will be displayed as ghost text.
-
-```vim
-" Toggle the current setting (on -> off, off -> on)
-:ViminiToggleAutocomplete
-
-" Explicitly turn autocomplete on
-:ViminiToggleAutocomplete on
-
-" Explicitly turn autocomplete off
-:ViminiToggleAutocomplete off
-```
-
 ### Git Integration
 
 Vimini offers commands to integrate with your Git workflow.
@@ -598,6 +559,12 @@ Opens a help buffer listing all available Vimini commands and their descriptions
 :ViminiHelp
 :ViminiHelp ViminiCode
 ```
+
+## Removed Features
+
+*   **Autocomplete**: The real-time, insert-mode autocomplete feature
+    (previously `:ViminiToggleAutocomplete` and `g:vimini_autocomplete`) has
+    been completely removed.
 
 ## Contributing
 

@@ -10,7 +10,6 @@ from vimini import handler
 from vimini import main
 from vimini import chat
 from vimini import code
-from vimini import autocomplete
 from vimini import commit
 
 
@@ -310,37 +309,6 @@ def test_code_channel_handler_flow():
 
         # Clean up store
         del code._BUFFER_DATA_STORE[70]
-
-
-def test_autocomplete_channel_handler_flow():
-    handler.clear_handlers()
-    autocomplete.cancel_autocomplete()
-
-    h = autocomplete.AutocompleteChannelHandler("auto_1")
-    handler.register_handler("auto_1", h)
-
-    with patch("vimini.autocomplete._show_autocomplete_popup") as mock_popup:
-        main.handle_channel_message(
-            {
-                "id": "auto_1",
-                "result": {"text": "return True\nmore"},
-            }
-        )
-        mock_popup.assert_called_once_with("return True")
-        assert h.is_finished()
-        assert handler.get_handler("auto_1") is None
-
-
-def test_autocomplete_channel_handler_error():
-    handler.clear_handlers()
-    h = autocomplete.AutocompleteChannelHandler("auto_2")
-    handler.register_handler("auto_2", h)
-
-    with patch("vimini.util.log_info") as mock_log:
-        main.handle_channel_message({"id": "auto_2", "error": {"message": "Cancelled"}})
-        assert h.is_finished()
-        assert handler.get_handler("auto_2") is None
-        assert any("Cancelled" in str(c) for c in mock_log.call_args_list)
 
 
 def test_setup_channel_handler_flow():

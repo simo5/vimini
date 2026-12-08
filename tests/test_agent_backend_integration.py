@@ -90,14 +90,6 @@ def test_server_execute_function_uses_get_client():
         assert resp[1]["result"]["status"] == "ok"
         assert resp[1]["result"]["text"] == "Generated for Commit msg"
 
-        # 3. autocomplete
-        execute_function(
-            "req3", "autocomplete", {"prompt": "def func():"}, result_q, "conn1"
-        )
-        conn, resp = result_q.get()
-        assert resp[1]["result"]["status"] == "ok"
-        assert resp[1]["result"]["text"] == "Generated for def func():"
-
 
 def test_chat_session_honors_has_history_false():
     dummy_client = DummyProxyClient()

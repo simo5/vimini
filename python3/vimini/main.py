@@ -2,7 +2,6 @@ import vim
 import os, subprocess, shlex, textwrap, json, tempfile, time
 from vimini import util
 from vimini.util import process_queue, get_model_name
-from vimini.autocomplete import autocomplete, cancel_autocomplete
 from vimini.code import code, show_diff, apply_code
 from vimini.commit import (
     commit,
@@ -514,9 +513,6 @@ def help(command_name=None):
         "",
         ":ViminiFiles",
         "    Manages remote files uploaded to Gemini.",
-        "",
-        ":ViminiToggleAutocomplete [on|off]",
-        "    Toggles real-time ghost-text autocomplete.",
         "",
         ":ViminiRipGrep {regex} {prompt}",
         "    Search with ripgrep and modify results with AI.",
