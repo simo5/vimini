@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Project Overview
-Vimini is a Vim / Neovim plugin that integrates Google Gemini for AI-assisted chat, code generation, reviews, commits, and autocomplete.
+Vimini is a Vim / Neovim plugin that integrates Google Gemini for AI-assisted chat, code generation, reviews, and commits.
 
 ## Repository Layout
 - `plugin/vimini.vim`: Vimscript entry point and command definitions.

@@ -101,12 +101,6 @@ def execute_function(req_id, method, params, result_queue, conn):
                 if isinstance(params, dict)
                 else True,
             }
-        elif method == "autocomplete":
-            client = get_client(config=AGENT_CONFIG)
-            model = AGENT_CONFIG.get("model")
-            prompt = params.get("prompt", "") if isinstance(params, dict) else ""
-            text = client.generate_content(prompt=prompt, model=model)
-            result = {"status": "ok", "text": text}
         else:
             result = {"status": "ok"}
         response = [
