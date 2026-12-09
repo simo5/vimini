@@ -544,7 +544,18 @@ The command opens a `Vimini Files` buffer that lists all your uploaded files.
 
 ### `:ViminiStatus`
 
-Opens a read-only buffer showing the status of currently running asynchronous jobs (e.g., code generation, chat, review). This is useful for monitoring long-running tasks.
+Opens a live read-only telemetry dashboard (`Vimini Status`) that queries the background agent server and merges it with local Vim state.
+
+**Information displayed:**
+*   **Agent & Transport**: Agent server PID, uptime, Vim channel state, active backend/model/endpoint, aggregate request/token/cache totals, and project config cache entries.
+*   **Active Chat Sessions**: Per-session state (`idle`, `streaming`, `thinking`, `waiting_approval`, `running_tool`), last-turn prompt token count (current context size), conversation history message count and payload size, turns vs. API calls, cumulative token counts and prompt-cache read/write hit rates, tool call counts/outcomes, and latency/throughput metrics (duration, TTFT, tokens/sec).
+*   **Active Jobs**: In-progress `:ViminiCode` and `:ViminiReview` sessions (including batch commit/turn progress), in-flight one-shot requests (`commit`, `autocomplete`, `list_models`), and local `:ViminiRipGrep` jobs.
+*   **Recent Jobs**: Ring buffer of the last 10 completed/failed jobs with duration and token summaries.
+
+**Keybindings inside `Vimini Status`:**
+*   **`r`**: Refresh immediately.
+*   **`<CR>`**: Jump to the Vim buffer associated with the selected chat session or job.
+*   **`q`**: Close the status window (automatically pauses the background refresh timer).
 
 ```vim
 :ViminiStatus

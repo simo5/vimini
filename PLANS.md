@@ -301,3 +301,193 @@ Declare two complementary tools in `python3/vimini/agent/chat.py`:
 - **Dirty-buffer reconciliation on `apply_patch`**: Warn or handle conflicts
   when `apply_patch` targets a file that currently has unsaved changes in an
   open Vim buffer.
+
+---
+
+## Conversation Compaction & Token/Cache Management
+
+### Motivation
+
+In multi-turn `:ViminiChat` sessions, every user message and every tool-call
+round-trip resends the full system instruction, tool declarations, and
+accumulated conversation history (including full `read_file` contents, diffs,
+and `test_code`/`build_code` outputs). Over a long session, input token usage
+grows quadratically across turns, increasing API costs and latency and
+eventually risking context-window overflow.
+
+Adding token/cache usage tracking together with manual and automatic
+conversation compaction lets users sustain long coding sessions while keeping
+input token counts bounded and preserving prompt-cache efficiency.
+
+### Goals & Design Principles
+
+- **Cache-aware checkpointing**: Prompt caching relies on an immutable prefix.
+  Never mutate or prune older messages on every single turn (which busts the
+  prefix cache on every request). Keep conversation history append-only between
+  discrete compaction checkpoints so prefix caches stay warm.
+- **Zero extra API calls for tracking**: Read exact token and cache metrics
+  directly from the streaming responses already returned by each backend rather
+  than issuing extra token-counting requests on every turn.
+- **Protocol safety across backends**: Never split an assistant tool call
+  (`function_call` / `tool_use` / `tool_calls`) from its corresponding tool
+  response. Always compact at a clean turn boundary and discard stale
+  provider-specific metadata (such as Anthropic `thinking` signatures or
+  Gemini/Proxy `thought_signature` fields) when seeding a fresh compacted
+  history.
+- **Transparent UX**: Let the user trigger compaction explicitly via `/compact`
+  (with optional focus instructions), optionally auto-compact at a configured
+  token threshold, and clearly display before/after token savings in the chat
+  buffer.
+
+### Token Usage & Cache Telemetry
+
+Extend `StreamChunk` (`python3/vimini/common/backends/base.py`) and backend
+streaming loops to capture per-turn usage metadata from existing responses:
+
+- **Gemini (`python3/vimini/common/backends/genai_backend.py`)**: Read
+  `chunk.usage_metadata` from the final streamed chunk
+  (`prompt_token_count`, `cached_content_token_count`,
+  `candidates_token_count`, `thoughts_token_count`).
+- **Anthropic (`python3/vimini/common/backends/anthropic_backend.py`)**: Read
+  `message.usage` from SSE `message_start` (`input_tokens`,
+  `cache_creation_input_tokens`, `cache_read_input_tokens`) and
+  `usage.output_tokens` from `message_delta`.
+- **Proxy / OpenAI (`python3/vimini/common/backends/proxy_backend.py`)**: Add
+  `"stream_options": {"include_usage": True}` to streaming `/chat/completions`
+  requests (with graceful fallback if an upstream proxy rejects or omits it)
+  and read `usage` (`prompt_tokens`, `completion_tokens`,
+  `prompt_tokens_details.cached_tokens`) from the final chunk.
+- **Fallback estimation**: If a backend/proxy omits usage metadata, fall back
+  to optional provider count APIs (`client.models.count_tokens` for Gemini,
+  `POST /v1/messages/count_tokens` for Anthropic) or a lightweight local
+  character heuristic (`len(text) // 4`).
+
+### Two-Layer Compaction Design
+
+1. **Layer 1: Deterministic Pruning (0 API calls, applied at compaction time)**
+   - Replace superseded `read_file` results (files later patched or re-read)
+     with a short placeholder referencing the file path.
+   - Collapse large older `test_code`, `build_code`, `git_diff`, and
+     `git_grep` tool outputs beyond the most recent turns into concise stubs
+     (command/exit status + truncated head/tail).
+
+2. **Layer 2: LLM Summarization Compaction (1 API call)**
+   - **Trigger conditions**:
+     - Manual: User runs `/compact [optional focus instructions]` in the chat
+       buffer.
+     - Automatic (optional, configurable): Triggered between user turns when
+       `last_prompt_tokens` exceeds a configured threshold (e.g., 70–80% of a
+       token budget).
+   - **Safe cut boundary**: Split only at a completed turn boundary (after an
+     assistant text response with no pending tool calls), or compact the entire
+     history up to the current idle point while optionally retaining the last
+     1–2 clean turns verbatim.
+   - **Summarization API call** (two supported modes):
+     - *Cache-warm mode (preferred when prompt caching is active)*: Call the
+       provider generate endpoint with the exact same `system_instruction`,
+       `tools`, and existing `history` prefix plus a final user summarization
+       prompt so the prefix is served from cache at the discounted rate:
+       - Gemini: `client.models.generate_content(model=..., contents=history + [summary_prompt], config=same_config)`
+       - Anthropic: `POST /v1/messages` with the same `system`, `tools`, and
+         `messages + [{"role": "user", "content": summary_prompt}]`
+       - Proxy: `POST /v1/chat/completions` with the same `tools` and
+         `messages + [{"role": "user", "content": summary_prompt}]`
+     - *Out-of-band cheap-model mode (fallback when cache is cold/unavailable)*:
+       Apply Layer 1 deterministic pruning, flatten older turns to a text
+       transcript, and run a standalone `client.generate_content(...)` call
+       (no tools, optionally using a faster/cheaper model).
+   - **Structured summary format**: Prompt the model (without invoking tools)
+     to produce a concise handoff covering:
+     - Goal and user requirements/constraints
+     - Key files inspected (paths and findings, not raw code dumps)
+     - Changes already made (edited/created files and commits)
+     - Verification state (builds/tests run, pass/fail status, open errors)
+     - Pending tasks and next steps
+
+3. **Session History Reset (Local state update, 0 API calls)**
+   - Seed the compacted session with a synthetic handoff pair:
+     - `user`: `"Here is a summary of our conversation so far...\n\n<summary>"`
+     - `assistant`/`model`: `"Understood. I have the context from our previous conversation and am ready to continue."`
+     - *(Optional)* Retained trailing verbatim turns.
+   - Backend application:
+     - **`GenAIChatSession`**: Recreate the local SDK chat via
+       `client.chats.create(model=model, config=config, history=compacted_history)`
+       (no network call until the next user turn).
+     - **`AnthropicChatSession`**: Replace `self.messages` with the compacted
+       messages (also dropping old `thinking` / `redacted_thinking` blocks).
+     - **`ProxyChatSession`**: Reset `self.messages` to `[system_msg] + compacted_messages`
+       (also dropping old tool `thought_signature` metadata).
+
+### Configuration & User Interface
+
+- **Chat command**: Support `/compact [instructions]` in
+  `python3/vimini/chat.py` (following the existing `/commit` command pattern),
+  sending a `compact` parameter/action over the chat IPC session and printing a
+  status notice (e.g., `[Compacted conversation: 84,200 -> 4,100 tokens]`).
+- **Configuration options** (global defaults in
+  `python3/vimini/common/config.py`, optional per-project overrides in
+  `PROJECT_CONFIG_SCHEMA`):
+  - `auto_compact_threshold`: integer token count (or `0` / disabled by
+    default) to trigger automatic compaction between turns.
+  - `compact_model`: optional lighter model name for out-of-band summarization.
+  - `show_token_usage`: boolean to log or display per-turn input/cached/output
+    token summaries in the chat buffer/status.
+
+### Companion Token & Caching Improvements
+
+Compaction delivers maximum savings when paired with related prompt-caching and
+tool-output improvements across the codebase:
+
+- **Explicit prompt caching**: Add `cache_control: {"type": "ephemeral"}`
+  breakpoints in `AnthropicChatSession` (`system`, `tools`, and latest history
+  turn) and evaluate optional Gemini `cached_content` support for long sessions
+  and uploaded `CodeSession` contexts.
+- **Prefix stability**: Order static instructions and `*uploaded_files` *before*
+  the dynamic user prompt in `python3/vimini/agent/code.py`, and move static
+  instructions into `system_instruction` (with the timestamp at the end) in
+  `python3/vimini/agent/review.py`.
+- **Bounded tool outputs**: Add optional `start_line`/`end_line` parameters and
+  size caps to `read_file` (`python3/vimini/common/util.py`), and truncate
+  excessive `test_code`/`build_code` output in `execute_project_tool()`
+  (`python3/vimini/agent/chat.py`).
+
+### Implementation Plan
+
+1. **Usage Metadata Support (`base.py`, `genai_backend.py`, `anthropic_backend.py`, `proxy_backend.py`)**
+   - Add optional `usage` dataclass/dict support to `StreamChunk` and capture
+     provider token + cache counts on every chat turn.
+   - Add a `compact_history(...)` or `reset_history(messages)` method on
+     `BaseChatSession` implemented by all three backends.
+2. **Compaction Engine (`python3/vimini/agent/chat.py` / new helper module)**
+   - Implement clean turn-boundary detection, Layer 1 deterministic pruning,
+     Layer 2 summarization prompt + API dispatch (cache-warm and out-of-band
+     modes), and session history replacement.
+   - Enforce auto-compact checks between turns when configured.
+3. **Vim Chat Integration (`python3/vimini/chat.py`)**
+   - Parse `/compact [optional instructions]` in chat input, dispatch to
+     `ChatSession`, and display compaction progress and before/after token
+     counts in the chat buffer.
+4. **Tests**
+   - Add unit tests in `tests/` covering:
+     - Usage metadata extraction across Gemini, Anthropic, and Proxy streams
+     - Safe turn-boundary splitting (never stranding `tool_use` / `tool_result`)
+     - Layer 1 pruning of superseded `read_file` and oversized tool outputs
+     - `/compact` IPC flow, summary generation, and local session reset for all
+       three backends
+     - Auto-compaction threshold triggering and error recovery (preserving
+       existing history if the summarization call fails)
+5. **Documentation**
+   - Document `/compact`, token usage reporting, and configuration options in
+     `README.md` and `doc/vimini.txt`.
+
+### Open Questions / Future Extensions
+
+- **Retaining recent turns vs. full summary**: Decide whether `/compact` should
+  keep the last 1–2 user/assistant turns verbatim by default or summarize the
+  entire conversation into a single handoff block.
+- **Inspecting the summary**: Consider letting users view or edit the generated
+  compaction summary (e.g., in a scratch buffer or folded section in chat) so
+  important nuance is never silently dropped.
+- **Targeted edit tool**: Pair compaction with a search-and-replace edit tool
+  (in addition to full-file `apply_patch`) to avoid storing repeated full-file
+  copies inside assistant `tool_use` history.

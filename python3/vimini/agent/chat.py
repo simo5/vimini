@@ -25,7 +25,8 @@ from vimini.common.util import (
     git_diff,
     generate_diff_for_file,
 )
-from vimini.agent.comms import CommSession
+from vimini.agent.comms import CommSession, build_estimated_usage
+from vimini.common.backends.base import measure_payload_chars
 from vimini.common.sanitize import sanitize_commit_subject
 from vimini.common.backends import (
     get_client,
@@ -38,6 +39,19 @@ from vimini.common.backends import (
 )
 
 logger = logging.getLogger("vimini_agent")
+
+
+def _count_declared_tools(tools):
+    if not tools:
+        return 0
+    total = 0
+    for t in tools:
+        fds = getattr(t, "function_declarations", None)
+        if isinstance(fds, (list, tuple)):
+            total += len(fds)
+        else:
+            total += 1
+    return total
 
 
 def create_generation_config(**kwargs):
@@ -638,6 +652,40 @@ class ChatSession(CommSession):
         self.session = None
         self.project_root = None
         self.chat_history = None
+        self.user_turns = 0
+        self.system_prompt_chars = 0
+        self.tool_count = 0
+        self._history_stats = {
+            "message_count": 0,
+            "approx_chars": 0,
+            "role_counts": {},
+        }
+        self.set_state("idle")
+
+    def _refresh_history_stats(self):
+        if self.session is None or not hasattr(self.session, "get_history_stats"):
+            return
+        try:
+            stats = self.session.get_history_stats()
+            if isinstance(stats, dict) and isinstance(stats.get("message_count"), int):
+                clean_stats = {
+                    "message_count": int(stats.get("message_count", 0)),
+                    "approx_chars": int(stats.get("approx_chars", 0)),
+                    "role_counts": dict(stats.get("role_counts") or {}),
+                }
+                with self._telemetry_lock:
+                    self._history_stats = clean_stats
+        except Exception:
+            pass
+
+    def get_status_snapshot(self):
+        snap = super().get_status_snapshot()
+        with self._telemetry_lock:
+            snap["user_turns"] = self.user_turns
+            snap["system_prompt_chars"] = self.system_prompt_chars
+            snap["tool_count"] = self.tool_count
+            snap["history"] = dict(self._history_stats)
+        return snap
 
     def execute_project_tool(self, tool, cmd, current_req_id, conn, timeout=None):
         if tool == "build_code":
@@ -863,6 +911,8 @@ class ChatSession(CommSession):
     def _process_command(self, req_id, params, conn):
         if isinstance(params, dict) and params.get("terminate"):
             logger.info(f"Terminating ChatSession for req_id: {self.req_id}")
+            self._final_status = "terminated"
+            self.set_state("terminated")
             self.running = False
             self.send_response(req_id, conn, result={"status": "terminated"})
             return
@@ -1049,6 +1099,14 @@ class ChatSession(CommSession):
                 disable_function_calling=False,
             )
 
+            with self._telemetry_lock:
+                self.system_prompt_chars = len(system_instruction_text)
+                self.tool_count = _count_declared_tools(current_tools)
+                self.backend_name = str(
+                    agent_config.get("backend") or self.backend_name
+                )
+                self.model_name = str(model or self.model_name)
+
             if hasattr(self.client, "create_chat"):
                 self.session = self.client.create_chat(
                     model=model,
@@ -1129,6 +1187,9 @@ class ChatSession(CommSession):
             self.send_response(req_id, conn, result={"status": "ok", "text": ""})
             return
 
+        with self._telemetry_lock:
+            self.user_turns += 1
+
         turn_state = {
             "commit_turn_allowed": commit_mode,
             "commit_mode": commit_mode,
@@ -1139,11 +1200,24 @@ class ChatSession(CommSession):
         def process_prompt_stream(current_prompt, current_req_id):
             pending_tool_calls = []
             accumulated_text = ""
+            self.set_state("streaming")
+            call_start = time.monotonic()
+            first_token_ttft = None
+            call_usage = None
+            output_chars = 0
+            thought_chars = 0
+            input_chars = measure_payload_chars(current_prompt)
             try:
                 response_stream = self.session.send_message_stream(current_prompt)
                 for chunk in response_stream:
                     if isinstance(chunk, StreamChunk):
+                        if chunk.usage is not None and chunk.usage.has_data():
+                            call_usage = chunk.usage
                         if chunk.thought:
+                            if first_token_ttft is None:
+                                first_token_ttft = time.monotonic() - call_start
+                            thought_chars += len(chunk.thought)
+                            self.set_state("thinking")
                             self.send_response(
                                 current_req_id,
                                 conn,
@@ -1154,6 +1228,10 @@ class ChatSession(CommSession):
                                 },
                             )
                         if chunk.text:
+                            if first_token_ttft is None:
+                                first_token_ttft = time.monotonic() - call_start
+                            output_chars += len(chunk.text)
+                            self.set_state("streaming")
                             accumulated_text += chunk.text
                             self.send_response(
                                 current_req_id,
@@ -1177,6 +1255,10 @@ class ChatSession(CommSession):
                             elif getattr(part, "thought", False):
                                 thought_chunk = getattr(part, "text", "") or ""
                                 if thought_chunk:
+                                    if first_token_ttft is None:
+                                        first_token_ttft = time.monotonic() - call_start
+                                    thought_chars += len(thought_chunk)
+                                    self.set_state("thinking")
                                     self.send_response(
                                         current_req_id,
                                         conn,
@@ -1190,6 +1272,10 @@ class ChatSession(CommSession):
                                 modified_text += part.text
 
                         if modified_text:
+                            if first_token_ttft is None:
+                                first_token_ttft = time.monotonic() - call_start
+                            output_chars += len(modified_text)
+                            self.set_state("streaming")
                             accumulated_text += modified_text
                             self.send_response(
                                 current_req_id,
@@ -1197,6 +1283,10 @@ class ChatSession(CommSession):
                                 result={"status": "chunk", "text": modified_text},
                             )
                     elif getattr(chunk, "text", None):
+                        if first_token_ttft is None:
+                            first_token_ttft = time.monotonic() - call_start
+                        output_chars += len(chunk.text)
+                        self.set_state("streaming")
                         accumulated_text += chunk.text
                         self.send_response(
                             current_req_id,
@@ -1208,6 +1298,8 @@ class ChatSession(CommSession):
                     f"Error in ChatSession for req_id {current_req_id}: {e}",
                     exc_info=True,
                 )
+                self.record_error()
+                self.set_state("error", str(e)[:80])
                 self.send_response(
                     current_req_id, conn, result={"status": "error", "error": str(e)}
                 )
@@ -1224,6 +1316,20 @@ class ChatSession(CommSession):
                             pass
                 self.session = None
                 return False
+
+            duration = time.monotonic() - call_start
+            if call_usage is None:
+                with self._telemetry_lock:
+                    est_in_chars = (
+                        self.system_prompt_chars
+                        + self._history_stats.get("approx_chars", 0)
+                        + input_chars
+                    )
+                call_usage = build_estimated_usage(
+                    est_in_chars, output_chars, thought_chars
+                )
+            self.record_usage(call_usage, duration=duration, ttft=first_token_ttft)
+            self._refresh_history_stats()
 
             if pending_tool_calls:
                 responses = []
@@ -1292,6 +1398,7 @@ class ChatSession(CommSession):
                                     diff_parts.append(f_diff)
 
                             if diff_errors:
+                                self.record_tool_call(tool_call.name, outcome="failed")
                                 responses.append(
                                     ToolResponse(
                                         name=tool_call.name,
@@ -1303,6 +1410,7 @@ class ChatSession(CommSession):
                                 continue
 
                             if not diff_parts:
+                                self.record_tool_call(tool_call.name, outcome="failed")
                                 responses.append(
                                     ToolResponse(
                                         name=tool_call.name,
@@ -1315,6 +1423,7 @@ class ChatSession(CommSession):
                             diff_content = "".join(diff_parts)
 
                         if not diff_content:
+                            self.record_tool_call(tool_call.name, outcome="failed")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1339,6 +1448,7 @@ class ChatSession(CommSession):
                                     os.remove(temp_file_path)
                                 except Exception:
                                     pass
+                            self.record_tool_call(tool_call.name, outcome="failed")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1400,6 +1510,7 @@ class ChatSession(CommSession):
                                     "tool_output": True,
                                 },
                             )
+                            self.record_tool_call(tool_call.name, outcome="failed")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1425,6 +1536,7 @@ class ChatSession(CommSession):
                                     "tool_output": True,
                                 },
                             )
+                            self.record_tool_call(tool_call.name, outcome="failed")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1453,6 +1565,7 @@ class ChatSession(CommSession):
                         if commit_perm == "deny":
                             turn_state["commit_mode"] = False
                             turn_state["commit_turn_allowed"] = False
+                            self.record_tool_call(tool_call.name, outcome="denied")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1467,6 +1580,7 @@ class ChatSession(CommSession):
                             commit_perm not in ("allow", "ask")
                             and not turn_state["commit_turn_allowed"]
                         ):
+                            self.record_tool_call(tool_call.name, outcome="denied")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1508,6 +1622,7 @@ class ChatSession(CommSession):
                             # The model did attempt the tool: do not fall back to
                             # parsing its plain text as a commit message.
                             turn_state["commit_tool_called"] = True
+                            self.record_tool_call(tool_call.name, outcome="failed")
                             responses.append(
                                 ToolResponse(
                                     name=tool_call.name,
@@ -1549,6 +1664,7 @@ class ChatSession(CommSession):
                             },
                         )
 
+                    self.set_state("waiting_approval", tool_call.name)
                     try:
                         next_item = self.cmd_queue.get()
                         if isinstance(next_item, tuple) and len(next_item) == 3:
@@ -1566,6 +1682,8 @@ class ChatSession(CommSession):
                         logger.info(
                             f"Terminating ChatSession for req_id: {self.req_id}"
                         )
+                        self._final_status = "terminated"
+                        self.set_state("terminated")
                         self.running = False
                         self.send_response(
                             current_req_id, conn, result={"status": "terminated"}
@@ -1585,6 +1703,11 @@ class ChatSession(CommSession):
                             if p in ("yes", "y", "approve", "approved", "ok"):
                                 is_approved = True
 
+                    if is_approved:
+                        self.set_state("running_tool", tool_call.name)
+                    self.record_tool_call(
+                        tool_call.name, outcome="approved" if is_approved else "denied"
+                    )
                     if tool_call.name == "list_directory":
                         if is_approved:
                             dir_path = args_dict.get("directory_path", ".")
@@ -1867,4 +1990,6 @@ class ChatSession(CommSession):
                 pass
         if not self.running:
             return
+        self._refresh_history_stats()
+        self.set_state("idle")
         self.send_response(req_id, conn, result={"status": "done"})

@@ -7,9 +7,12 @@ from vimini.common.backends.base import (
     FunctionDeclaration,
     Schema,
     StreamChunk,
+    TokenUsage,
     Tool,
     ToolCall,
     ToolResponse,
+    measure_payload_chars,
+    safe_int,
 )
 from vimini.common.genai import (
     get_client,
@@ -18,6 +21,27 @@ from vimini.common.genai import (
 )
 
 logger = logging.getLogger("vimini_agent")
+
+
+def _extract_genai_usage(obj: Any) -> Optional[TokenUsage]:
+    meta = getattr(obj, "usage_metadata", None)
+    if meta is None:
+        return None
+    input_tokens = safe_int(getattr(meta, "prompt_token_count", 0))
+    output_tokens = safe_int(getattr(meta, "candidates_token_count", 0))
+    thought_tokens = safe_int(getattr(meta, "thoughts_token_count", 0))
+    cache_read_tokens = safe_int(getattr(meta, "cached_content_token_count", 0))
+    total_tokens = safe_int(getattr(meta, "total_token_count", 0))
+    if total_tokens == 0:
+        total_tokens = input_tokens + output_tokens + thought_tokens
+    usage = TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thought_tokens=thought_tokens,
+        cache_read_tokens=cache_read_tokens,
+        total_tokens=total_tokens,
+    )
+    return usage if usage.has_data() else None
 
 
 def _to_genai_schema(schema: Any) -> Any:
@@ -157,6 +181,25 @@ class GenAIChatSession(BaseChatSession):
                 logger.warning(f"Error getting GenAI chat history: {e}")
         return []
 
+    def get_history_stats(self) -> Dict[str, Any]:
+        history = self.get_history() or []
+        role_counts: Dict[str, int] = {}
+        approx_chars = 0
+        for item in history:
+            role = (
+                item.get("role")
+                if isinstance(item, dict)
+                else getattr(item, "role", None)
+            )
+            role_key = str(role) if role else "unknown"
+            role_counts[role_key] = role_counts.get(role_key, 0) + 1
+            approx_chars += measure_payload_chars(item)
+        return {
+            "message_count": len(history),
+            "approx_chars": approx_chars,
+            "role_counts": role_counts,
+        }
+
     def send_message_stream(
         self, prompt_or_tool_responses: Any
     ) -> Iterator[StreamChunk]:
@@ -184,6 +227,7 @@ class GenAIChatSession(BaseChatSession):
             text = ""
             thought = ""
             tool_calls = []
+            usage = _extract_genai_usage(chunk)
 
             if (
                 getattr(chunk, "candidates", None)
@@ -209,7 +253,9 @@ class GenAIChatSession(BaseChatSession):
             elif getattr(chunk, "text", None):
                 text += chunk.text
 
-            yield StreamChunk(text=text, thought=thought, tool_calls=tool_calls)
+            yield StreamChunk(
+                text=text, thought=thought, tool_calls=tool_calls, usage=usage
+            )
 
 
 class GenAIBackend(BaseClient):
@@ -222,6 +268,7 @@ class GenAIBackend(BaseClient):
         if not api_key:
             api_key = load_api_key(config=config, api_key_file=api_key_file)
         self.client = get_client(api_key=api_key)
+        self._last_usage: Optional[TokenUsage] = None
 
     def list_models(self) -> List[Dict[str, Any]]:
         models_iter = self.client.models.list()
@@ -258,9 +305,11 @@ class GenAIBackend(BaseClient):
                 disable_function_calling=True,
                 system_instruction=system_instruction,
             )
+        self._last_usage = None
         response = self.client.models.generate_content(
             model=model, contents=prompt, config=config
         )
+        self._last_usage = _extract_genai_usage(response)
         return getattr(response, "text", "") or ""
 
     def generate_content_stream(
@@ -293,6 +342,7 @@ class GenAIBackend(BaseClient):
         for chunk in response_stream:
             text = ""
             thought = ""
+            usage = _extract_genai_usage(chunk)
             if (
                 getattr(chunk, "candidates", None)
                 and chunk.candidates
@@ -306,7 +356,7 @@ class GenAIBackend(BaseClient):
                         text += part.text
             elif getattr(chunk, "text", None):
                 text += chunk.text
-            yield StreamChunk(text=text, thought=thought)
+            yield StreamChunk(text=text, thought=thought, usage=usage)
 
     def create_chat(
         self,

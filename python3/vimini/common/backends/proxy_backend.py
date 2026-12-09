@@ -8,8 +8,11 @@ from vimini.common.backends.base import (
     BaseChatSession,
     BaseClient,
     StreamChunk,
+    TokenUsage,
     ToolCall,
     ToolResponse,
+    measure_payload_chars,
+    safe_int,
 )
 from vimini.common.config import (
     DEFAULT_API_VERSION,
@@ -20,6 +23,42 @@ from vimini.common.config import (
 logger = logging.getLogger("vimini_agent")
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
+
+
+def _parse_openai_usage(usage_dict: Any) -> Optional[TokenUsage]:
+    if not isinstance(usage_dict, dict):
+        return None
+    input_tokens = safe_int(usage_dict.get("prompt_tokens"))
+    output_tokens = safe_int(usage_dict.get("completion_tokens"))
+    total_tokens = safe_int(usage_dict.get("total_tokens"))
+
+    prompt_details = usage_dict.get("prompt_tokens_details")
+    cache_read = (
+        safe_int(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, dict)
+        else 0
+    )
+    if cache_read == 0:
+        cache_read = safe_int(usage_dict.get("prompt_cache_hit_tokens"))
+
+    completion_details = usage_dict.get("completion_tokens_details")
+    thought_tokens = (
+        safe_int(completion_details.get("reasoning_tokens"))
+        if isinstance(completion_details, dict)
+        else 0
+    )
+
+    if total_tokens == 0:
+        total_tokens = input_tokens + output_tokens
+
+    usage = TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thought_tokens=thought_tokens,
+        cache_read_tokens=cache_read,
+        total_tokens=total_tokens,
+    )
+    return usage if usage.has_data() else None
 
 
 def convert_schema_to_openai(schema: Any) -> Dict[str, Any]:
@@ -159,6 +198,25 @@ class ProxyChatSession(BaseChatSession):
     def get_history(self) -> List[Any]:
         return []
 
+    def get_history_stats(self) -> Dict[str, Any]:
+        role_counts: Dict[str, int] = {}
+        approx_chars = 0
+        message_count = 0
+        for msg in self.messages:
+            role = str(msg.get("role") or "unknown")
+            if role == "system":
+                continue
+            message_count += 1
+            role_counts[role] = role_counts.get(role, 0) + 1
+            approx_chars += measure_payload_chars(msg.get("content"))
+            if "tool_calls" in msg:
+                approx_chars += measure_payload_chars(msg.get("tool_calls"))
+        return {
+            "message_count": message_count,
+            "approx_chars": approx_chars,
+            "role_counts": role_counts,
+        }
+
     @staticmethod
     def _merge_streamed_function_name(current: str, incoming: str) -> str:
         """
@@ -259,15 +317,18 @@ class ProxyChatSession(BaseChatSession):
         if self.tools:
             payload["tools"] = self.tools
 
-        resp = self.backend._make_request(
-            "/chat/completions", data=payload, stream=True
-        )
+        resp = self.backend._make_stream_request("/chat/completions", payload)
 
         accumulated_text = ""
         accumulated_thought = ""
         tool_call_chunks: Dict[int, Dict[str, Any]] = {}
+        final_usage: Optional[TokenUsage] = None
 
         for event_data in self.backend._read_sse_stream(resp):
+            parsed_usage = _parse_openai_usage(event_data.get("usage"))
+            if parsed_usage is not None:
+                final_usage = parsed_usage
+
             choices = event_data.get("choices", [])
             if not choices:
                 continue
@@ -319,7 +380,9 @@ class ProxyChatSession(BaseChatSession):
                     )
                 )
 
-            yield StreamChunk(tool_calls=completed_tool_calls)
+            yield StreamChunk(tool_calls=completed_tool_calls, usage=final_usage)
+        elif final_usage is not None:
+            yield StreamChunk(usage=final_usage)
 
         # Record assistant response in local conversation history
         asst_msg: Dict[str, Any] = {"role": "assistant"}
@@ -353,6 +416,8 @@ class ProxyBackend(BaseClient):
         if api_key is None and config:
             api_key = load_backend_api_key(config)
         self.api_key = api_key
+        self._last_usage: Optional[TokenUsage] = None
+        self._supports_stream_usage = True
 
         self.api_version = (
             str(self.config.get("api_version") or DEFAULT_API_VERSION)
@@ -408,6 +473,27 @@ class ProxyBackend(BaseClient):
         except Exception as e:
             logger.error(f"ProxyAPI request error for {url}: {e}")
             raise RuntimeError(f"ProxyAPI connection error: {e}") from e
+
+    def _make_stream_request(self, endpoint: str, payload: Dict[str, Any]):
+        """
+        Issues a streaming request with stream_options.include_usage=True when
+        supported, falling back automatically if an upstream proxy rejects it.
+        """
+        if self._supports_stream_usage:
+            req_payload = dict(payload)
+            req_payload["stream_options"] = {"include_usage": True}
+            try:
+                return self._make_request(endpoint, data=req_payload, stream=True)
+            except RuntimeError as e:
+                err_str = str(e)
+                if "HTTP error 400" in err_str or "HTTP error 422" in err_str:
+                    logger.info(
+                        "ProxyAPI rejected stream_options.include_usage; retrying without it."
+                    )
+                    self._supports_stream_usage = False
+                    return self._make_request(endpoint, data=payload, stream=True)
+                raise
+        return self._make_request(endpoint, data=payload, stream=True)
 
     def _read_sse_stream(self, resp) -> Iterator[Dict[str, Any]]:
         buffer = ""
@@ -513,7 +599,10 @@ class ProxyBackend(BaseClient):
             "messages": messages,
             "stream": False,
         }
+        self._last_usage = None
         data = self._make_request("/chat/completions", data=payload, stream=False)
+        if isinstance(data, dict):
+            self._last_usage = _parse_openai_usage(data.get("usage"))
         choices = data.get("choices", [])
         if choices:
             msg = choices[0].get("message", {})
@@ -548,8 +637,12 @@ class ProxyBackend(BaseClient):
         }
         if response_schema is not None:
             payload["response_format"] = {"type": "json_object"}
-        resp = self._make_request("/chat/completions", data=payload, stream=True)
+        resp = self._make_stream_request("/chat/completions", payload)
+        final_usage: Optional[TokenUsage] = None
         for event_data in self._read_sse_stream(resp):
+            parsed_usage = _parse_openai_usage(event_data.get("usage"))
+            if parsed_usage is not None:
+                final_usage = parsed_usage
             choices = event_data.get("choices", [])
             if not choices:
                 continue
@@ -560,6 +653,9 @@ class ProxyBackend(BaseClient):
             )
             if text_chunk or thought_chunk:
                 yield StreamChunk(text=text_chunk, thought=thought_chunk)
+
+        if final_usage is not None:
+            yield StreamChunk(usage=final_usage)
 
     def create_chat(
         self,

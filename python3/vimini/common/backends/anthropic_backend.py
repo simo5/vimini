@@ -9,8 +9,11 @@ from vimini.common.backends.base import (
     BaseChatSession,
     BaseClient,
     StreamChunk,
+    TokenUsage,
     ToolCall,
     ToolResponse,
+    measure_payload_chars,
+    safe_int,
 )
 from vimini.common.config import (
     DEFAULT_ANTHROPIC_MAX_TOKENS,
@@ -24,6 +27,40 @@ from vimini.common.config import (
 logger = logging.getLogger("vimini_agent")
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+
+
+def _parse_anthropic_usage(usage_dict: Any) -> Optional[TokenUsage]:
+    if not isinstance(usage_dict, dict):
+        return None
+    uncached_input = safe_int(usage_dict.get("input_tokens"))
+    cache_read = safe_int(usage_dict.get("cache_read_input_tokens"))
+    cache_creation = safe_int(usage_dict.get("cache_creation_input_tokens"))
+    input_tokens = uncached_input + cache_read + cache_creation
+    output_tokens = safe_int(usage_dict.get("output_tokens"))
+    total_tokens = input_tokens + output_tokens
+    usage = TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_creation_tokens=cache_creation,
+        total_tokens=total_tokens,
+    )
+    return usage if usage.has_data() else None
+
+
+def _merge_anthropic_usage_fields(target: Dict[str, int], raw: Any) -> None:
+    if not isinstance(raw, dict):
+        return
+    for key in (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ):
+        if key in raw:
+            val = safe_int(raw.get(key))
+            if val > 0 or key not in target:
+                target[key] = val
 
 
 def convert_schema_to_anthropic(schema: Any) -> Dict[str, Any]:
@@ -170,6 +207,19 @@ class AnthropicChatSession(BaseChatSession):
 
     def get_history(self) -> List[Any]:
         return []
+
+    def get_history_stats(self) -> Dict[str, Any]:
+        role_counts: Dict[str, int] = {}
+        approx_chars = 0
+        for msg in self.messages:
+            role = str(msg.get("role") or "unknown")
+            role_counts[role] = role_counts.get(role, 0) + 1
+            approx_chars += measure_payload_chars(msg.get("content"))
+        return {
+            "message_count": len(self.messages),
+            "approx_chars": approx_chars,
+            "role_counts": role_counts,
+        }
 
     def _get_pending_tool_use_ids(self) -> List[str]:
         """
@@ -469,11 +519,20 @@ class AnthropicChatSession(BaseChatSession):
         accumulated_text = ""
         accumulated_thought = ""
         content_blocks: Dict[int, Dict[str, Any]] = {}
+        raw_usage: Dict[str, int] = {}
 
         for event_data in self.backend._read_sse_stream(resp):
             event_type = event_data.get("type")
 
-            if event_type == "content_block_start":
+            if event_type == "message_start":
+                msg_obj = event_data.get("message")
+                if isinstance(msg_obj, dict):
+                    _merge_anthropic_usage_fields(raw_usage, msg_obj.get("usage"))
+
+            elif event_type == "message_delta":
+                _merge_anthropic_usage_fields(raw_usage, event_data.get("usage"))
+
+            elif event_type == "content_block_start":
                 idx = event_data.get("index", 0)
                 content_blocks[idx] = dict(event_data.get("content_block", {}))
                 if content_blocks[idx].get("type") == "tool_use":
@@ -523,6 +582,8 @@ class AnthropicChatSession(BaseChatSession):
             elif event_type == "content_block_stop":
                 pass
 
+        final_usage = _parse_anthropic_usage(raw_usage) if raw_usage else None
+
         # Assemble completed tool calls
         completed_tool_calls: List[ToolCall] = []
         for idx in sorted(content_blocks.keys()):
@@ -545,7 +606,9 @@ class AnthropicChatSession(BaseChatSession):
                 )
 
         if completed_tool_calls:
-            yield StreamChunk(tool_calls=completed_tool_calls)
+            yield StreamChunk(tool_calls=completed_tool_calls, usage=final_usage)
+        elif final_usage is not None:
+            yield StreamChunk(usage=final_usage)
 
         # Record assistant response in conversation history
         asst_content = []
@@ -608,6 +671,7 @@ class AnthropicBackend(BaseClient):
         if api_key is None and config:
             api_key = load_backend_api_key(config)
         self.api_key = api_key
+        self._last_usage: Optional[TokenUsage] = None
 
         self.api_version = (
             str(self.config.get("api_version") or DEFAULT_API_VERSION)
@@ -816,7 +880,10 @@ class AnthropicBackend(BaseClient):
                 "budget_tokens": self.thinking_budget_tokens,
             }
 
+        self._last_usage = None
         data = self._make_request("/messages", data=payload, stream=False)
+        if isinstance(data, dict):
+            self._last_usage = _parse_anthropic_usage(data.get("usage"))
         content = data.get("content", [])
         if isinstance(content, list):
             text_parts = [
@@ -860,9 +927,16 @@ class AnthropicBackend(BaseClient):
             }
 
         resp = self._make_request("/messages", data=payload, stream=True)
+        raw_usage: Dict[str, int] = {}
         for event_data in self._read_sse_stream(resp):
             event_type = event_data.get("type")
-            if event_type == "content_block_delta":
+            if event_type == "message_start":
+                msg_obj = event_data.get("message")
+                if isinstance(msg_obj, dict):
+                    _merge_anthropic_usage_fields(raw_usage, msg_obj.get("usage"))
+            elif event_type == "message_delta":
+                _merge_anthropic_usage_fields(raw_usage, event_data.get("usage"))
+            elif event_type == "content_block_delta":
                 delta = event_data.get("delta", {})
                 delta_type = delta.get("type")
                 text_chunk = ""
@@ -873,6 +947,10 @@ class AnthropicBackend(BaseClient):
                     thought_chunk = delta.get("thinking", "") or ""
                 if text_chunk or thought_chunk:
                     yield StreamChunk(text=text_chunk, thought=thought_chunk)
+
+        final_usage = _parse_anthropic_usage(raw_usage) if raw_usage else None
+        if final_usage is not None:
+            yield StreamChunk(usage=final_usage)
 
     def create_chat(
         self,

@@ -6,6 +6,7 @@ python_root = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..
 if python_root not in sys.path:
     sys.path.insert(0, python_root)
 
+import collections
 import socket
 import threading
 import json
@@ -17,13 +18,131 @@ import logging
 import traceback
 import signal
 import atexit
+from vimini.agent.comms import build_estimated_usage, normalize_usage_dict
 from vimini.common.backends import get_client
 from vimini.common.config import load_global_config
+from vimini.common.util import get_project_cache_stats
 
 MAX_RECEIVE_BUFFER_SIZE = 1024 * 1024
 AGENT_CONFIG = {}
 _sessions = {}
 _sessions_lock = threading.Lock()
+
+
+def _empty_server_totals():
+    return {
+        "requests": 0,
+        "errors": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thought_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
+_stats_lock = threading.Lock()
+_SERVER_START_TIME = time.time()
+_SERVER_SOCKET_PATH = ""
+_CONNECTED_CLIENTS = 0
+_SERVER_TOTALS = _empty_server_totals()
+_ACTIVE_REQUESTS = {}
+_RECENT_JOBS = collections.deque(maxlen=10)
+
+
+def reset_telemetry(socket_path=""):
+    global _SERVER_START_TIME, _SERVER_SOCKET_PATH, _CONNECTED_CLIENTS, _SERVER_TOTALS
+    with _stats_lock:
+        _SERVER_START_TIME = time.time()
+        _SERVER_SOCKET_PATH = str(socket_path or "")
+        _CONNECTED_CLIENTS = 0
+        _SERVER_TOTALS = _empty_server_totals()
+        _ACTIVE_REQUESTS.clear()
+        _RECENT_JOBS.clear()
+
+
+def _record_server_usage(usage, increment_requests=True):
+    usage_dict = normalize_usage_dict(usage)
+    with _stats_lock:
+        if increment_requests:
+            _SERVER_TOTALS["requests"] += 1
+        if usage_dict is not None:
+            _SERVER_TOTALS["input_tokens"] += usage_dict["input_tokens"]
+            _SERVER_TOTALS["output_tokens"] += usage_dict["output_tokens"]
+            _SERVER_TOTALS["thought_tokens"] += usage_dict["thought_tokens"]
+            _SERVER_TOTALS["cache_read_tokens"] += usage_dict["cache_read_tokens"]
+            _SERVER_TOTALS["cache_creation_tokens"] += usage_dict[
+                "cache_creation_tokens"
+            ]
+            _SERVER_TOTALS["total_tokens"] += usage_dict["total_tokens"]
+
+
+def _record_server_error():
+    with _stats_lock:
+        _SERVER_TOTALS["errors"] += 1
+
+
+def _record_recent_job(summary):
+    if not isinstance(summary, dict):
+        return
+    with _stats_lock:
+        _RECENT_JOBS.appendleft(dict(summary))
+
+
+def _set_connected_clients(count):
+    global _CONNECTED_CLIENTS
+    with _stats_lock:
+        _CONNECTED_CLIENTS = max(0, int(count))
+
+
+def build_status_snapshot():
+    """
+    Returns a lightweight, thread-safe, JSON-serializable telemetry snapshot of
+    the agent server, active sessions, in-flight one-shot requests, and recent jobs.
+    """
+    now = time.time()
+    with _sessions_lock:
+        live_sessions = [s for s in _sessions.values() if s.is_alive()]
+
+    session_snapshots = []
+    for session in live_sessions:
+        try:
+            session_snapshots.append(session.get_status_snapshot())
+        except Exception as e:
+            logger.warning(f"Error collecting status snapshot for session: {e}")
+
+    with _stats_lock:
+        totals = dict(_SERVER_TOTALS)
+        active_requests = [dict(r) for r in _ACTIVE_REQUESTS.values()]
+        recent_jobs = [dict(j) for j in _RECENT_JOBS]
+        started_at = _SERVER_START_TIME
+        socket_path = _SERVER_SOCKET_PATH
+        connected_clients = _CONNECTED_CLIENTS
+
+    try:
+        project_cache = get_project_cache_stats()
+    except Exception:
+        project_cache = {}
+
+    return {
+        "status": "ok",
+        "timestamp": now,
+        "pid": os.getpid(),
+        "started_at": started_at,
+        "uptime": round(max(0.0, now - started_at), 1),
+        "socket_path": socket_path,
+        "connected_clients": connected_clients,
+        "agent_config": {
+            "backend": AGENT_CONFIG.get("backend"),
+            "model": AGENT_CONFIG.get("model"),
+        },
+        "totals": totals,
+        "caches": {"project_config": project_cache},
+        "sessions": session_snapshots,
+        "active_requests": active_requests,
+        "recent_jobs": recent_jobs,
+    }
 
 
 def get_var_dir():
@@ -59,7 +178,35 @@ def execute_function(req_id, method, params, result_queue, conn):
     Worker function executed inside spawned thread.
     Only executes logic and posts result back to parent via result_queue.
     """
+    if method == "status":
+        result = build_status_snapshot()
+        response = [
+            0,
+            {"id": req_id, "jsonrpc": "2.0", "method": method, "result": result},
+        ]
+        result_queue.put((conn, response))
+        return
+
     logger.info(f"Executing method: {method} (id: {req_id})")
+    track_job = method in ("list_models", "commit")
+    start_mono = time.monotonic()
+    req_key = str(req_id)
+    job_usage = None
+    job_status = "ok"
+    job_detail = ""
+    backend_name = str(AGENT_CONFIG.get("backend") or "")
+    model_name = str(AGENT_CONFIG.get("model") or "")
+
+    if track_job:
+        with _stats_lock:
+            _ACTIVE_REQUESTS[req_key] = {
+                "id": req_key,
+                "method": method,
+                "started_at": time.time(),
+                "backend": backend_name,
+                "model": model_name,
+            }
+
     try:
         if method == "setup":
             load_global_config()
@@ -72,12 +219,24 @@ def execute_function(req_id, method, params, result_queue, conn):
         elif method == "list_models":
             client = get_client(config=AGENT_CONFIG)
             models = client.list_models()
+            _record_server_usage(None, increment_requests=True)
+            job_detail = f"{len(models)} models"
             result = {"status": "ok", "models": models}
         elif method == "commit":
             client = get_client(config=AGENT_CONFIG)
             model = AGENT_CONFIG.get("model")
             prompt = params.get("prompt", "") if isinstance(params, dict) else ""
             text = client.generate_content(prompt=prompt, model=model)
+            raw_usage = (
+                client.get_last_usage() if hasattr(client, "get_last_usage") else None
+            )
+            if raw_usage is None:
+                raw_usage = build_estimated_usage(
+                    input_chars=len(str(prompt or "")),
+                    output_chars=len(str(text or "")),
+                )
+            job_usage = normalize_usage_dict(raw_usage)
+            _record_server_usage(job_usage, increment_requests=True)
             result = {
                 "status": "ok",
                 "text": text,
@@ -108,6 +267,9 @@ def execute_function(req_id, method, params, result_queue, conn):
             {"id": req_id, "jsonrpc": "2.0", "method": method, "result": result},
         ]
     except Exception as e:
+        job_status = "error"
+        job_detail = str(e)[:80]
+        _record_server_error()
         logger.error(
             f"Error executing method '{method}' (id: {req_id}): {e}", exc_info=True
         )
@@ -120,6 +282,23 @@ def execute_function(req_id, method, params, result_queue, conn):
                 "error": {"code": -32603, "message": str(e)},
             },
         ]
+    finally:
+        if track_job:
+            with _stats_lock:
+                _ACTIVE_REQUESTS.pop(req_key, None)
+            _record_recent_job(
+                {
+                    "id": req_key,
+                    "method": method,
+                    "status": job_status,
+                    "duration": round(max(0.0, time.monotonic() - start_mono), 3),
+                    "finished_at": time.time(),
+                    "usage": job_usage,
+                    "backend": backend_name,
+                    "model": model_name,
+                    "detail": job_detail,
+                }
+            )
     result_queue.put((conn, response))
 
 
@@ -150,6 +329,15 @@ def cleanup_sessions():
 
 
 def handle_incoming_request(req_id, method, params, result_queue, conn):
+    if method == "status":
+        result = build_status_snapshot()
+        response = [
+            0,
+            {"id": req_id, "jsonrpc": "2.0", "method": method, "result": result},
+        ]
+        result_queue.put((conn, response))
+        return
+
     session_cls = get_session_class(method)
     if session_cls:
         with _sessions_lock:
@@ -158,6 +346,10 @@ def handle_incoming_request(req_id, method, params, result_queue, conn):
                 session = session_cls(
                     req_id, result_queue, agent_config=AGENT_CONFIG, request=params
                 )
+                session._on_usage_recorded = lambda u: _record_server_usage(
+                    u, increment_requests=True
+                )
+                session._on_session_finished = _record_recent_job
                 _sessions[req_id] = session
                 session.start()
         session.post_cmd(req_id, params, conn)
@@ -204,6 +396,7 @@ class AgentServer:
 
     def start(self):
         logger.info(f"Starting AgentServer on socket: {self.socket_path}")
+        reset_telemetry(socket_path=self.socket_path)
         try:
             load_global_config()
         except Exception as e:
@@ -349,6 +542,7 @@ class AgentServer:
                             c.close()
                         except Exception:
                             pass
+                    _set_connected_clients(len(clients))
                     continue
 
                 for s in readable:
@@ -358,6 +552,7 @@ class AgentServer:
                             conn.setblocking(False)
                             clients.append(conn)
                             buffers[conn] = bytearray()
+                            _set_connected_clients(len(clients))
                         except Exception as e:
                             logger.error(
                                 f"Error accepting connection: {e}", exc_info=True
@@ -371,6 +566,7 @@ class AgentServer:
                                     clients.remove(s)
                                 if s in buffers:
                                     del buffers[s]
+                                _set_connected_clients(len(clients))
                                 s.close()
                             else:
                                 buffers[s].extend(data)
@@ -401,9 +597,10 @@ class AgentServer:
                                                 f"Unexpected message format: {type(msg)}"
                                             )
 
-                                        logger.info(
-                                            f"Received message method: {method} (id: {req_id})"
-                                        )
+                                        if method != "status":
+                                            logger.info(
+                                                f"Received message method: {method} (id: {req_id})"
+                                            )
 
                                         handle_incoming_request(
                                             req_id, method, params, self.result_queue, s
@@ -433,6 +630,7 @@ class AgentServer:
                                 clients.remove(s)
                             if s in buffers:
                                 del buffers[s]
+                            _set_connected_clients(len(clients))
                             try:
                                 s.close()
                             except Exception:
@@ -446,6 +644,7 @@ class AgentServer:
                     c.close()
                 except Exception:
                     pass
+            _set_connected_clients(0)
             self.cleanup()
             try:
                 if self._atexit_callback:

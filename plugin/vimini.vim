@@ -34,15 +34,32 @@ let g:vimini_channel = get(g:, 'vimini_channel', v:null)
 
 let s:plugin_root_dir = fnamemodify(resolve(expand('<sfile>:p')), ':h')
 
+py3 << EOF
+def _vimini_report_exception(context, exc):
+    try:
+        from vimini import util
+        util.report_exception(context, exc)
+        return
+    except Exception:
+        pass
+    try:
+        import vim
+        short_err = " ".join(str(exc).split())
+        if len(short_err) > 120:
+            short_err = short_err[:117] + "..."
+        safe = f"[Vimini] {context}: {short_err} (full traceback in log)".replace("'", '"').replace("\n", " ").replace("\r", "")
+        vim.command(f"echohl ErrorMsg | echomsg '{safe}' | echohl None")
+    except Exception:
+        pass
+EOF
+
 function! ViminiChannelCallback(channel, msg)
   py3 << EOF
 try:
     from vimini import main
-    msg = vim.eval('a:msg')
-    main.handle_channel_message(msg)
+    main.handle_channel_message(vim.eval('json_encode(a:msg)'))
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Channel callback error: {error_message}'")
+    _vimini_report_exception("Channel callback error", e)
 EOF
 endfunction
 
@@ -71,8 +88,7 @@ try:
     if socket_path:
         vim.command(f"let s:socket_path = '{socket_path}'")
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 
 if !empty(s:socket_path)
@@ -84,24 +100,23 @@ import vim
 try:
     main.send_setup()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 
 " Expose a function to list available models
 function! ViminiListModels()
   if !exists('g:vimini_channel') || type(g:vimini_channel) != v:t_channel || ch_status(g:vimini_channel) !=# 'open'
-    echoerr '[Vimini] Error: Agent server channel is not open.'
+    echohl ErrorMsg | echomsg '[Vimini] Error: Agent server channel is not open.' | echohl None
     return
   endif
   echo '[Vimini] Fetching models...'
-  try
-    let l:req = py3eval('main.list_models()')
-    call ch_sendexpr(g:vimini_channel, l:req)
-  catch
-    let l:error_message = substitute(v:exception, "'", "''", 'g')
-    echoerr '[Vimini] Error: ' . l:error_message
-  endtry
+  py3 << EOF
+try:
+    from vimini import main, util
+    util.send_channel_request(main.list_models(), silent=False)
+except Exception as e:
+    _vimini_report_exception("Error", e)
+EOF
 endfunction
 
 command! ViminiListModels call ViminiListModels()
@@ -115,8 +130,7 @@ try:
     backend_arg = vim.eval('l:backend')
     main.backend_command(backend_arg if backend_arg else None)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -133,8 +147,7 @@ try:
     from vimini import main
     main.chat()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -200,8 +213,7 @@ try:
     else:
         main.logging()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error setting log state: {error_message}'")
+    _vimini_report_exception("Error setting log state", e)
 EOF
 
   echo "[Vimini] Logging is now " . g:vimini_logging
@@ -218,8 +230,7 @@ try:
     verbose = vim.eval('g:vimini_thinking') == 'on'
     main.code(prompt, verbose=verbose)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -240,8 +251,7 @@ try:
     job_id = int(job_id_arg) if job_id_arg is not None else None
     main.apply_code(job_id=job_id)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -377,8 +387,7 @@ try:
     verbose = vim.eval('g:vimini_thinking') == 'on'
     main.review(prompt, git_objects=git_objects, security_focus=security_focus, verbose=verbose, save=save_review, save_path=save_path, pr=pr, mr=mr, remote=remote)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -391,8 +400,7 @@ try:
     from vimini import main
     main.show_diff()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -427,8 +435,7 @@ try:
     refinement = vim.eval('l:prompt_refinement')
     main.commit(assistant=assistant, regenerate=regenerate, amend=amend, refinement=refinement)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -452,8 +459,7 @@ try:
     from vimini import main
     main.files_command()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -466,8 +472,7 @@ try:
     from vimini import main
     main.context_files_command()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -480,8 +485,7 @@ try:
     from vimini import main
     main.config_command()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -494,8 +498,7 @@ try:
     from vimini import main
     main.global_config_command()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -539,8 +542,7 @@ try:
     arg_string = vim.eval('a:q_args')
     main.ripgrep_command(arg_string)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -553,8 +555,7 @@ try:
     from vimini import main
     main.ripgrep_apply()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -569,8 +570,7 @@ try:
     cmd = vim.eval('l:cmd')
     main.help(cmd)
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -584,8 +584,7 @@ try:
     from vimini import main
     main.status_command()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -610,8 +609,7 @@ try:
     if socket_path:
         vim.command(f"let s:socket_path = '{socket_path}'")
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error reloading: {error_message}'")
+    _vimini_report_exception("Error reloading", e)
 EOF
 
   if !empty(s:socket_path)
@@ -623,8 +621,7 @@ import vim
 try:
     main.send_setup()
 except Exception as e:
-    error_message = str(e).replace("\n", " ").replace("\r", " ").replace("'", "''")
-    vim.command(f"echoerr '[Vimini] Error: {error_message}'")
+    _vimini_report_exception("Error", e)
 EOF
 endfunction
 
@@ -635,16 +632,31 @@ let s:status_timer = -1
 function! ViminiInternalUpdateStatus(timer)
   py3 << EOF
 try:
-    from vimini import util
-    util.update_status_buffer()
-except Exception:
-    pass
+    from vimini import status
+    timer_arg = int(vim.eval('a:timer'))
+    status.request_status_update(force=(timer_arg == 0))
+except Exception as e:
+    try:
+        from vimini import util
+        util.log_exception("Status update error", e)
+    except Exception:
+        pass
+EOF
+endfunction
+
+function! ViminiInternalStatusJump()
+  py3 << EOF
+try:
+    from vimini import status
+    status.jump_to_selected_job()
+except Exception as e:
+    _vimini_report_exception("Status jump error", e)
 EOF
 endfunction
 
 function! ViminiInternalStartStatusTimer()
   if s:status_timer == -1
-    let s:status_timer = timer_start(1000, 'ViminiInternalUpdateStatus', {'repeat': -1})
+    let s:status_timer = timer_start(2000, 'ViminiInternalUpdateStatus', {'repeat': -1})
   endif
 endfunction
 

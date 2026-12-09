@@ -208,6 +208,18 @@ def _resolve_project_data_file_path(project_name=None, start_dir=None):
     return file_path
 
 
+def get_project_cache_stats():
+    """
+    Returns lightweight counts of the in-memory project configuration caches.
+    """
+    with _PROJECT_CACHE_LOCK:
+        return {
+            "data_cache_entries": len(_PROJECT_DATA_CACHE),
+            "path_cache_entries": len(_PROJECT_PATH_CACHE),
+            "max_entries": _MAX_PROJECT_CACHE_ENTRIES,
+        }
+
+
 def invalidate_project_data_cache(file_path=None):
     """
     Invalidates cached project configuration data (and any deduplicated

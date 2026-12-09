@@ -4,7 +4,9 @@ import logging
 import re
 import json
 import subprocess
-from vimini.agent.comms import CommSession
+import time
+from vimini.agent.comms import CommSession, build_estimated_usage
+from vimini.common.backends.base import measure_payload_chars
 from vimini.common.backends import (
     get_client,
     Tool,
@@ -244,6 +246,14 @@ def _execute_review_stream(
         if not session._check_running(req_id, conn):
             break
 
+        session.set_state("streaming")
+        call_start = time.monotonic()
+        first_token_ttft = None
+        call_usage = None
+        output_chars = 0
+        thought_chars = 0
+        input_chars = measure_payload_chars(current_input)
+
         response_stream = chat_session.send_message_stream(current_input)
         pending_tool_calls = []
 
@@ -252,7 +262,13 @@ def _execute_review_stream(
                 break
 
             if isinstance(chunk, StreamChunk):
+                if chunk.usage is not None and chunk.usage.has_data():
+                    call_usage = chunk.usage
                 if chunk.thought and not save:
+                    if first_token_ttft is None:
+                        first_token_ttft = time.monotonic() - call_start
+                    thought_chars += len(chunk.thought)
+                    session.set_state("thinking")
                     session.send_response(
                         req_id,
                         conn,
@@ -262,7 +278,16 @@ def _execute_review_stream(
                             "verbose": verbose,
                         },
                     )
+                elif chunk.thought:
+                    if first_token_ttft is None:
+                        first_token_ttft = time.monotonic() - call_start
+                    thought_chars += len(chunk.thought)
+                    session.set_state("thinking")
                 if chunk.text:
+                    if first_token_ttft is None:
+                        first_token_ttft = time.monotonic() - call_start
+                    output_chars += len(chunk.text)
+                    session.set_state("streaming")
                     if save:
                         accumulator.append(chunk.text)
                     else:
@@ -287,20 +312,29 @@ def _execute_review_stream(
                         pending_tool_calls.append(part.function_call)
                     elif getattr(part, "thought", False):
                         thought_chunk = getattr(part, "text", "") or ""
-                        if thought_chunk and not save:
-                            session.send_response(
-                                req_id,
-                                conn,
-                                result={
-                                    "status": "thought",
-                                    "thought": thought_chunk,
-                                    "verbose": verbose,
-                                },
-                            )
+                        if thought_chunk:
+                            if first_token_ttft is None:
+                                first_token_ttft = time.monotonic() - call_start
+                            thought_chars += len(thought_chunk)
+                            session.set_state("thinking")
+                            if not save:
+                                session.send_response(
+                                    req_id,
+                                    conn,
+                                    result={
+                                        "status": "thought",
+                                        "thought": thought_chunk,
+                                        "verbose": verbose,
+                                    },
+                                )
                     elif hasattr(part, "text") and part.text:
                         modified_text += part.text
 
                 if modified_text:
+                    if first_token_ttft is None:
+                        first_token_ttft = time.monotonic() - call_start
+                    output_chars += len(modified_text)
+                    session.set_state("streaming")
                     if save:
                         accumulator.append(modified_text)
                     else:
@@ -312,6 +346,10 @@ def _execute_review_stream(
             elif hasattr(chunk, "text"):
                 try:
                     if chunk.text:
+                        if first_token_ttft is None:
+                            first_token_ttft = time.monotonic() - call_start
+                        output_chars += len(chunk.text)
+                        session.set_state("streaming")
                         if save:
                             accumulator.append(chunk.text)
                         else:
@@ -323,10 +361,17 @@ def _execute_review_stream(
                 except Exception:
                     pass
 
+        duration = time.monotonic() - call_start
+        if call_usage is None:
+            call_usage = build_estimated_usage(input_chars, output_chars, thought_chars)
+        session.record_usage(call_usage, duration=duration, ttft=first_token_ttft)
+
         if not pending_tool_calls or not session._check_running(req_id, conn):
             break
 
         turn += 1
+        with session._telemetry_lock:
+            session.current_turn = turn
         if max_turns is not None and turn > max_turns:
             session.limit_reached = True
             logger.warning(
@@ -372,6 +417,7 @@ def _execute_review_stream(
                     },
                 )
 
+            session.set_state("running_tool", tool_call.name)
             try:
                 if tool_call.name == "list_directory":
                     dir_path = args_dict.get("directory_path", ".")
@@ -433,6 +479,9 @@ def _execute_review_stream(
             is_error = raw_result.startswith(
                 ("Error", "Security error", "Unknown tool")
             )
+            session.record_tool_call(
+                tool_call.name, outcome="failed" if is_error else "ok"
+            )
             if is_error:
                 logger.warning(
                     f"Review tool call failed: {tool_call.name}({args_dict}) -> {raw_result}"
@@ -491,6 +540,23 @@ class ReviewSession(CommSession):
         )
         self.method = "review"
         self.limit_reached = False
+        self.review_mode = "interactive"
+        self.total_commits = 0
+        self.current_commit_index = 0
+        self.current_commit_sha = ""
+        self.current_turn = 0
+        self.max_turns = DEFAULT_MAX_TURNS
+
+    def get_status_snapshot(self):
+        snap = super().get_status_snapshot()
+        with self._telemetry_lock:
+            snap["review_mode"] = self.review_mode
+            snap["total_commits"] = self.total_commits
+            snap["current_commit_index"] = self.current_commit_index
+            snap["current_commit_sha"] = self.current_commit_sha
+            snap["current_turn"] = self.current_turn
+            snap["max_turns"] = self.max_turns
+        return snap
 
     def _check_running(self, current_req_id, conn):
         unhandled_items = []
@@ -504,6 +570,8 @@ class ReviewSession(CommSession):
                     c_req_id = current_req_id
                 if isinstance(c_params, dict) and c_params.get("terminate"):
                     logger.info(f"Terminating ReviewSession for req_id: {self.req_id}")
+                    self._final_status = "terminated"
+                    self.set_state("terminated")
                     self.running = False
                     self.send_response(
                         c_req_id, c_conn, result={"status": "terminated"}
@@ -523,6 +591,8 @@ class ReviewSession(CommSession):
         params = params if isinstance(params, dict) else {}
         if params.get("terminate"):
             logger.info(f"Terminating ReviewSession for req_id: {self.req_id}")
+            self._final_status = "terminated"
+            self.set_state("terminated")
             self.running = False
             self.send_response(req_id, conn, result={"status": "terminated"})
             return
@@ -564,6 +634,14 @@ class ReviewSession(CommSession):
         target_dir = params.get("target_dir", repo_path)
         worktree_ref = params.get("worktree_ref")
 
+        with self._telemetry_lock:
+            self.review_mode = "batch"
+            self.project_root = repo_path
+            self.total_commits = len(commit_list)
+            self.max_turns = max_turns
+            self.backend_name = str(agent_config.get("backend") or self.backend_name)
+            self.model_name = str(model or self.model_name)
+
         try:
             client = get_client(config=agent_config)
             total_commits = len(commit_list)
@@ -574,6 +652,10 @@ class ReviewSession(CommSession):
                     if not self._check_running(req_id, conn):
                         break
                     patch_num = index + 1
+                    with self._telemetry_lock:
+                        self.current_commit_index = patch_num
+                        self.current_commit_sha = commit_sha[:7]
+                        self.current_turn = 0
                     status_msg = f"Reviewing commit {patch_num}/{total_commits}: {commit_sha[:7]}... (Async)"
                     self.send_response(
                         req_id,
@@ -731,29 +813,24 @@ class ReviewSession(CommSession):
             if not self.running:
                 return
 
+            self._final_status = "completed"
+            self.set_state("completed")
+            result = {
+                "status": "batch_completed",
+                "message": "All reviews completed and saved.",
+            }
             if any_limit_reached:
-                self.send_response(
-                    req_id,
-                    conn,
-                    result={
-                        "status": "batch_completed",
-                        "message": f"All reviews completed with warnings (reached maximum limit of {max_turns} turns).",
-                        "limit_reached": True,
-                    },
-                )
-                return
-            self.send_response(
-                req_id,
-                conn,
-                result={
-                    "status": "batch_completed",
-                    "message": "All reviews completed and saved.",
-                },
-            )
+                result["message"] = f"All reviews completed with warnings (reached maximum limit of {max_turns} turns)."
+                result["limit_reached"] = True
+
+            self.send_response(req_id, conn, result)
         except Exception as e:
             logger.error(
                 f"Error in batch ReviewSession for req_id {req_id}: {e}", exc_info=True
             )
+            self._final_status = "error"
+            self.record_error()
+            self.set_state("error", str(e)[:80])
             self.send_response(
                 req_id, conn, result={"status": "error", "error": str(e)}
             )
@@ -790,6 +867,13 @@ class ReviewSession(CommSession):
         if not project_root:
             project_root = get_project_root()
         worktree_ref = params.get("worktree_ref")
+
+        with self._telemetry_lock:
+            self.review_mode = "interactive"
+            self.project_root = project_root
+            self.max_turns = max_turns
+            self.backend_name = str(agent_config.get("backend") or self.backend_name)
+            self.model_name = str(model or self.model_name)
 
         try:
             client = get_client(config=agent_config)
@@ -828,22 +912,24 @@ class ReviewSession(CommSession):
             if not self.running:
                 return
 
+            self._final_status = "completed"
+            self.set_state("completed")
+            result = {
+                "status": "completed",
+            }
+
             if self.limit_reached:
-                self.send_response(
-                    req_id,
-                    conn,
-                    result={
-                        "status": "completed",
-                        "limit_reached": True,
-                        "max_turns": max_turns,
-                    },
-                )
-            else:
-                self.send_response(req_id, conn, result={"status": "completed"})
+                result["limit_reached"] = True
+                result["max_turns"] = max_turns
+
+            self.send_response(req_id, conn, result)
         except Exception as e:
             logger.error(
                 f"Error in ReviewSession for req_id {req_id}: {e}", exc_info=True
             )
+            self._final_status = "error"
+            self.record_error()
+            self.set_state("error", str(e)[:80])
             self.send_response(
                 req_id, conn, result={"status": "error", "error": str(e)}
             )

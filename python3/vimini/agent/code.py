@@ -3,7 +3,9 @@ import json
 import logging
 import re
 import difflib
-from vimini.agent.comms import CommSession
+import time
+from vimini.agent.comms import CommSession, build_estimated_usage
+from vimini.common.backends.base import measure_payload_chars
 from vimini.common.backends import (
     get_client,
     Schema,
@@ -97,11 +99,24 @@ class CodeSession(CommSession):
             req_id, result_queue, agent_config=agent_config, request=request
         )
         self.method = "code"
+        self.prompt_preview = ""
+        self.context_file_count = 0
+        self.context_bytes = 0
+
+    def get_status_snapshot(self):
+        snap = super().get_status_snapshot()
+        with self._telemetry_lock:
+            snap["prompt_preview"] = self.prompt_preview
+            snap["context_file_count"] = self.context_file_count
+            snap["context_bytes"] = self.context_bytes
+        return snap
 
     def _process_command(self, req_id, params, conn):
         params = params if isinstance(params, dict) else {}
         if params.get("terminate"):
             logger.info(f"Terminating CodeSession for req_id: {self.req_id}")
+            self._final_status = "terminated"
+            self.set_state("terminated")
             self.running = False
             self.send_response(req_id, conn, result={"status": "terminated"})
             return
@@ -110,15 +125,29 @@ class CodeSession(CommSession):
         model = agent_config.get("model")
 
         prompt = params.get("prompt", "")
+        prompt_first_line = (
+            str(prompt or "").strip().splitlines()[0]
+            if str(prompt or "").strip()
+            else ""
+        )
+        with self._telemetry_lock:
+            self.prompt_preview = prompt_first_line[:60]
+            self.backend_name = str(agent_config.get("backend") or self.backend_name)
+            self.model_name = str(model or self.model_name)
         verbose = params.get("verbose", False)
         project_root = params.get("project_root")
         if not project_root:
             err_msg = "Project root is missing or empty. Operation aborted."
             logger.error(err_msg)
+            self._final_status = "error"
+            self.record_error()
+            self.set_state("error", err_msg[:80])
             self.send_response(
                 req_id, conn, result={"status": "error", "error": err_msg}
             )
             return
+        with self._telemetry_lock:
+            self.project_root = project_root
 
         file_paths_to_include = params.get("file_paths_to_include", [])
         buffers = params.get("buffers", [])
@@ -150,6 +179,7 @@ class CodeSession(CommSession):
                 required=["files"],
             )
 
+            self.set_state("uploading_context")
             uploaded_files = (
                 client.upload_context_files(
                     logger,
@@ -163,6 +193,18 @@ class CodeSession(CommSession):
             context_file_names = [
                 f.display_name for f in uploaded_files if hasattr(f, "display_name")
             ]
+            ctx_bytes = 0
+            for f_obj in uploaded_files:
+                sz = getattr(f_obj, "size_bytes", None)
+                if isinstance(sz, int):
+                    ctx_bytes += sz
+            if ctx_bytes == 0 and buffers:
+                ctx_bytes = measure_payload_chars(buffers)
+            with self._telemetry_lock:
+                self.context_file_count = len(uploaded_files) or len(
+                    file_paths_to_include or []
+                )
+                self.context_bytes = ctx_bytes
             processing_errors = []
 
             file_list_str = "\n".join(
@@ -195,6 +237,13 @@ class CodeSession(CommSession):
                 *uploaded_files,
             ]
 
+            self.set_state("streaming")
+            call_start = time.monotonic()
+            first_token_ttft = None
+            call_usage = None
+            output_chars = 0
+            thought_chars = 0
+            input_chars = len(full_prompt[0]) + ctx_bytes
             response_stream = client.generate_content_stream(
                 model=model,
                 prompt=full_prompt,
@@ -206,7 +255,13 @@ class CodeSession(CommSession):
 
             for chunk in response_stream:
                 if isinstance(chunk, StreamChunk):
+                    if chunk.usage is not None and chunk.usage.has_data():
+                        call_usage = chunk.usage
                     if chunk.thought:
+                        if first_token_ttft is None:
+                            first_token_ttft = time.monotonic() - call_start
+                        thought_chars += len(chunk.thought)
+                        self.set_state("thinking")
                         self.send_response(
                             req_id,
                             conn,
@@ -216,6 +271,10 @@ class CodeSession(CommSession):
                             },
                         )
                     if chunk.text:
+                        if first_token_ttft is None:
+                            first_token_ttft = time.monotonic() - call_start
+                        output_chars += len(chunk.text)
+                        self.set_state("streaming")
                         json_aggregator += chunk.text
                         self.send_response(
                             req_id,
@@ -232,6 +291,10 @@ class CodeSession(CommSession):
                             if hasattr(part, "thought") and part.thought:
                                 thought_chunk = part.text or ""
                                 if thought_chunk:
+                                    if first_token_ttft is None:
+                                        first_token_ttft = time.monotonic() - call_start
+                                    thought_chars += len(thought_chunk)
+                                    self.set_state("thinking")
                                     self.send_response(
                                         req_id,
                                         conn,
@@ -243,6 +306,10 @@ class CodeSession(CommSession):
                             elif hasattr(part, "text") and part.text:
                                 text_chunk = part.text
                                 if text_chunk:
+                                    if first_token_ttft is None:
+                                        first_token_ttft = time.monotonic() - call_start
+                                    output_chars += len(text_chunk)
+                                    self.set_state("streaming")
                                     json_aggregator += text_chunk
                                     self.send_response(
                                         req_id,
@@ -256,6 +323,10 @@ class CodeSession(CommSession):
                     try:
                         text_chunk = chunk.text
                         if text_chunk:
+                            if first_token_ttft is None:
+                                first_token_ttft = time.monotonic() - call_start
+                            output_chars += len(text_chunk)
+                            self.set_state("streaming")
                             json_aggregator += text_chunk
                             self.send_response(
                                 req_id,
@@ -268,6 +339,14 @@ class CodeSession(CommSession):
                     except Exception:
                         pass
 
+            duration = time.monotonic() - call_start
+            if call_usage is None:
+                call_usage = build_estimated_usage(
+                    input_chars, output_chars, thought_chars
+                )
+            self.record_usage(call_usage, duration=duration, ttft=first_token_ttft)
+            self.set_state("generating_diff")
+
             try:
                 parsed_json = json.loads(json_aggregator)
                 files_to_process = parsed_json.get("files", [])
@@ -278,6 +357,9 @@ class CodeSession(CommSession):
                 logger.error(
                     f"Error parsing JSON in CodeSession for req_id {req_id}: {parse_err}"
                 )
+                self._final_status = "error"
+                self.record_error()
+                self.set_state("error", err_msg[:80])
                 self.send_response(
                     req_id,
                     conn,
@@ -369,11 +451,16 @@ class CodeSession(CommSession):
                 "diff_output": diff_text,
                 "processing_errors": processing_errors,
             }
+            self._final_status = "completed"
+            self.set_state("completed")
             self.send_response(req_id, conn, result=result)
         except Exception as e:
             logger.error(
                 f"Error in CodeSession for req_id {req_id}: {e}", exc_info=True
             )
+            self._final_status = "error"
+            self.record_error()
+            self.set_state("error", str(e)[:80])
             result = {"status": "error", "error": str(e), "project_root": project_root}
             self.send_response(req_id, conn, result=result)
         finally:

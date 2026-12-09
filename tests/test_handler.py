@@ -1,5 +1,6 @@
 import sys
 import os
+import json
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(
@@ -11,6 +12,7 @@ from vimini import main
 from vimini import chat
 from vimini import code
 from vimini import commit
+from vimini import util
 
 
 class MockVimDictionary:
@@ -358,3 +360,74 @@ def test_commit_channel_handler_flow():
         mock_commit_resp.assert_called_once()
         assert h.is_finished()
         assert handler.get_handler("commit_1") is None
+
+
+def test_handle_channel_message_decodes_json_string_preserving_types():
+    handler.clear_handlers()
+    mock_handler = MagicMock()
+    mock_handler.is_finished.return_value = True
+    handler.register_handler("typed_req", mock_handler)
+
+    raw_json = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "typed_req",
+            "result": {"count": 0, "ratio": 0.5, "ok": False, "empty": None},
+        }
+    )
+    main.handle_channel_message(raw_json)
+
+    mock_handler.handle_response.assert_called_once_with(
+        {"count": 0, "ratio": 0.5, "ok": False, "empty": None}
+    )
+    assert handler.get_handler("typed_req") is None
+
+
+def test_report_exception_logs_traceback_and_displays_single_line(tmp_path):
+    import vim
+
+    log_file = tmp_path / "vimini.log"
+    old_logger = util._LOGGER
+    try:
+        util.set_logging(str(log_file))
+        with (
+            patch.object(vim, "command") as mock_cmd,
+            patch("vimini.util.get_git_repo_name", return_value="vimini"),
+        ):
+            try:
+                raise TypeError("'>' not supported\nwith newline")
+            except Exception as exc:
+                util.report_exception("Channel callback error", exc)
+
+        # Status bar command uses echohl ErrorMsg | echomsg (never echoerr)
+        assert mock_cmd.called
+        cmd_str = mock_cmd.call_args[0][0]
+        assert "echoerr" not in cmd_str
+        assert "echohl ErrorMsg | echomsg" in cmd_str
+        assert "\n" not in cmd_str
+        assert "full traceback in log" in cmd_str
+        assert "Channel callback error" in cmd_str
+
+        # Full traceback is written to the active log file
+        log_content = log_file.read_text(encoding="utf-8")
+        assert "Traceback (most recent call last):" in log_content
+        assert "TypeError: '>' not supported" in log_content
+        assert "Channel callback error" in log_content
+    finally:
+        util.set_logging(None)
+        util._LOGGER = old_logger
+
+
+def test_report_exception_without_logger_does_not_raise():
+    import vim
+
+    old_logger = util._LOGGER
+    try:
+        util._LOGGER = None
+        with patch.object(vim, "command", side_effect=RuntimeError("vim busy")):
+            try:
+                raise ValueError("boom")
+            except Exception as exc:
+                util.report_exception("Channel callback error", exc)
+    finally:
+        util._LOGGER = old_logger
