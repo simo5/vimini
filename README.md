@@ -158,6 +158,7 @@ customizations.
       "chat_interaction": "Pop-up",
       "chat_notification": "Off",
       "manage_terminal_title": false,
+      "use_stateful_api": true,
       "backends": {
         "Gemini": {
           "api": "genai",
@@ -188,15 +189,18 @@ customizations.
     **Manage Terminal Title (`manage_terminal_title`, default `false`):**
     When enabled and Vim is started inside a project root (a git repository), Vimini manages the terminal title via Vim's `'title'`/`'titlestring'` options using `"Project-Name: File-name"` for regular files and short labels (e.g. `"Project-Name: Chat"`, `"Project-Name: Patch"`, `"Project-Name: Commit"`) for Vimini buffers. Outside a project root (e.g. `/etc`), Vimini leaves your existing terminal/Vim title settings untouched. When a chat notification fires, a red exclamation mark (`❗ `) is prepended to the title and automatically cleared once a dialog is answered, or when a newly opened notification buffer receives focus (or any keypress if it opened with focus).
 
+    **Stateful Server-Side Chat APIs (`use_stateful_api`, default `true`):**
+    When enabled, multi-turn chat sessions (`:ViminiChat` and `:ViminiReview`) prefer provider stateful APIs when available—specifically the OpenAI Responses API (`/v1/responses` with `previous_response_id`) for `"api": "openai"` backends and the Gemini Interactions API (`previous_interaction_id`) for `"api": "genai"` backends when exposed by the installed `google-genai` SDK. On subsequent turns and tool-call round-trips, Vimini sends only the new user prompt or tool-output delta instead of re-uploading the full conversation history. If an endpoint or proxy does not support the stateful API (or a server-side session ID expires mid-conversation), Vimini automatically falls back to stateless endpoints (`/chat/completions` or `chats.create()`) using its local shadow history. Anthropic backends (`"api": "anthropic"`) always use stateless `/v1/messages`. Because stateful endpoints persist conversation turns on the provider's servers (e.g. `store: true`), users with Zero Data Retention or privacy requirements can set `"use_stateful_api": false` globally (or per backend inside `backends.<name>`) in `~/.var/vimini/config.json` or via `:ViminiGlobalConfig`.
+
 ### `:ViminiGlobalConfig`
 
 Opens an interactive configuration editor in a new split window to configure global Vimini settings and model provider backends stored in `~/.var/vimini/config.json`.
 
 **How to use the global configuration manager:**
 *   Move the cursor to any configuration option or backend line.
-*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `review_max_turns`, enter a positive integer between 1 and 200. On `chat_interaction`, `chat_notification`, or `manage_terminal_title`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
+*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `review_max_turns`, enter a positive integer between 1 and 200. On `chat_interaction`, `chat_notification`, `manage_terminal_title`, or `use_stateful_api`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
 *   **`a`**: Adds a new backend and prompts for API type, default model, API key file, and base URL for OpenAI-compatible or Anthropic backends.
-*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `review_max_turns`, `chat_interaction`, `chat_notification`, `manage_terminal_title`, or a UI preference back to default. The last backend cannot be deleted.
+*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `review_max_turns`, `chat_interaction`, `chat_notification`, `manage_terminal_title`, `use_stateful_api`, or a UI preference back to default. The last backend cannot be deleted.
 *   **`r`**: Resets all global configuration options to their last saved state.
 *   **`q`**: Closes the configuration window. If modifications were made, a confirmation prompt asks whether to save changes permanently to `~/.var/vimini/config.json`.
 
@@ -548,7 +552,7 @@ Opens a live read-only telemetry dashboard (`Vimini Status`) that queries the ba
 
 **Information displayed:**
 *   **Agent & Transport**: Agent server PID, uptime, Vim channel state, active backend/model/endpoint, aggregate request/token/cache totals, and project config cache entries.
-*   **Active Chat Sessions**: Per-session state (`idle`, `streaming`, `thinking`, `waiting_approval`, `running_tool`), last-turn prompt token count (current context size), conversation history message count and payload size, turns vs. API calls, cumulative token counts and prompt-cache read/write hit rates, tool call counts/outcomes, and latency/throughput metrics (duration, TTFT, tokens/sec).
+*   **Active Chat Sessions**: Per-session state (`idle`, `streaming`, `thinking`, `waiting_approval`, `running_tool`), active API session mode (`stateful (responses)`, `stateful (interactions)`, or `stateless`), last-turn prompt token count (current context size), conversation history message count and payload size, turns vs. API calls, cumulative token counts and prompt-cache read/write hit rates, tool call counts/outcomes, and latency/throughput metrics (duration, TTFT, tokens/sec).
 *   **Active Jobs**: In-progress `:ViminiCode` and `:ViminiReview` sessions (including batch commit/turn progress), in-flight one-shot requests (`commit`, `autocomplete`, `list_models`), and local `:ViminiRipGrep` jobs.
 *   **Recent Jobs**: Ring buffer of the last 10 completed/failed jobs with duration and token summaries.
 

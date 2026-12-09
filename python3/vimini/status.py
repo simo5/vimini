@@ -387,10 +387,12 @@ def build_status_lines(
             state_lbl = _format_state_label(s, now)
             s_backend = s.get("backend") or backend_name
             s_model = s.get("model") or model
+            s_mode = s.get("session_mode")
+            mode_part = f" [{s_mode}]" if s_mode else ""
             bufnr = job_buffers.get(sid)
             buf_part = f" | Buf #{bufnr}" if bufnr is not None else ""
             add(
-                f"[{sid}] Chat ({proj}) — {state_lbl} | {s_backend} / {s_model}{buf_part}",
+                f"[{sid}] Chat ({proj}) — {state_lbl} | {s_backend} / {s_model}{mode_part}{buf_part}",
                 job_id=sid,
             )
 

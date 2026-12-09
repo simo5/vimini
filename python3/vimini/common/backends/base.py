@@ -2,6 +2,31 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional
 
+from vimini.common.config import (
+    DEFAULT_USE_STATEFUL_API,
+    normalize_use_stateful_api,
+)
+
+
+def resolve_use_stateful_api(
+    explicit: Optional[bool] = None,
+    backend_config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Resolves use_stateful_api for a backend instance without reading disk config.
+    Precedence: explicit argument > backend_config['use_stateful_api'] > DEFAULT_USE_STATEFUL_API.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    if (
+        isinstance(backend_config, dict)
+        and backend_config.get("use_stateful_api") is not None
+    ):
+        normalized = normalize_use_stateful_api(backend_config.get("use_stateful_api"))
+        if normalized is not None:
+            return normalized
+    return DEFAULT_USE_STATEFUL_API
+
 
 class TypeEnum:
     def __init__(self, name: str):
@@ -213,6 +238,13 @@ class BaseChatSession(ABC):
         }
         """
         return {"message_count": 0, "approx_chars": 0, "role_counts": {}}
+
+    def get_session_mode(self) -> str:
+        """
+        Returns the active API mode for this chat session (for example,
+        'stateless', 'stateful (responses)', or 'stateful (interactions)').
+        """
+        return "stateless"
 
 
 class BaseClient(ABC):

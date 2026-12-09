@@ -18,6 +18,7 @@ from vimini.common.backends.proxy_backend import (
     ProxyChatSession,
     convert_schema_to_openai,
     convert_tools_to_openai,
+    convert_tools_to_openai_responses,
 )
 from vimini.common.backends.anthropic_backend import (
     AnthropicBackend,
@@ -32,6 +33,7 @@ from vimini.common.config import (
     load_backend_api_key,
     validate_global_config,
     backend_requires_api_key,
+    backend_use_stateful_api,
 )
 
 
@@ -70,6 +72,7 @@ def get_backend(
 
     backend_cfg = dict(backends[backend_name])
     api = backend_cfg.get("api", "genai")
+    use_stateful_api = backend_use_stateful_api(backend_cfg, global_config=global_cfg)
 
     if api_key is None:
         api_key = load_backend_api_key(backend_cfg)
@@ -86,6 +89,7 @@ def get_backend(
             api_key=api_key,
             api_key_file=backend_cfg.get("api_key_file"),
             config=backend_cfg,
+            use_stateful_api=use_stateful_api,
         )
     elif api == "openai":
         return ProxyBackend(
@@ -93,6 +97,7 @@ def get_backend(
             api_key=api_key,
             base_url=backend_cfg.get("base_url"),
             headers=backend_cfg.get("headers"),
+            use_stateful_api=use_stateful_api,
         )
     elif api == "anthropic":
         return AnthropicBackend(
@@ -100,6 +105,7 @@ def get_backend(
             api_key=api_key,
             base_url=backend_cfg.get("base_url"),
             headers=backend_cfg.get("headers"),
+            use_stateful_api=use_stateful_api,
         )
 
     raise ValueError(f"Unsupported API protocol '{api}' for backend '{backend_name}'.")
@@ -144,6 +150,7 @@ __all__ = [
     "AnthropicChatSession",
     "convert_schema_to_openai",
     "convert_tools_to_openai",
+    "convert_tools_to_openai_responses",
     "convert_schema_to_anthropic",
     "convert_tools_to_anthropic",
     "get_backend",

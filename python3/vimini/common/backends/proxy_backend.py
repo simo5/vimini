@@ -12,6 +12,7 @@ from vimini.common.backends.base import (
     ToolCall,
     ToolResponse,
     measure_payload_chars,
+    resolve_use_stateful_api,
     safe_int,
 )
 from vimini.common.config import (
@@ -45,6 +46,40 @@ def _parse_openai_usage(usage_dict: Any) -> Optional[TokenUsage]:
     thought_tokens = (
         safe_int(completion_details.get("reasoning_tokens"))
         if isinstance(completion_details, dict)
+        else 0
+    )
+
+    if total_tokens == 0:
+        total_tokens = input_tokens + output_tokens
+
+    usage = TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thought_tokens=thought_tokens,
+        cache_read_tokens=cache_read,
+        total_tokens=total_tokens,
+    )
+    return usage if usage.has_data() else None
+
+
+def _parse_openai_responses_usage(usage_dict: Any) -> Optional[TokenUsage]:
+    if not isinstance(usage_dict, dict):
+        return None
+    input_tokens = safe_int(usage_dict.get("input_tokens"))
+    output_tokens = safe_int(usage_dict.get("output_tokens"))
+    total_tokens = safe_int(usage_dict.get("total_tokens"))
+
+    input_details = usage_dict.get("input_tokens_details")
+    cache_read = (
+        safe_int(input_details.get("cached_tokens"))
+        if isinstance(input_details, dict)
+        else 0
+    )
+
+    output_details = usage_dict.get("output_tokens_details")
+    thought_tokens = (
+        safe_int(output_details.get("reasoning_tokens"))
+        if isinstance(output_details, dict)
         else 0
     )
 
@@ -177,6 +212,88 @@ def convert_tools_to_openai(tools: Any) -> List[Dict[str, Any]]:
     return openai_tools
 
 
+def _ensure_responses_object_properties(schema: Any) -> Any:
+    if not isinstance(schema, dict):
+        return schema
+    res = dict(schema)
+    if res.get("type") == "object":
+        res.setdefault("properties", {})
+    if isinstance(res.get("properties"), dict):
+        res["properties"] = {
+            k: _ensure_responses_object_properties(v)
+            for k, v in res["properties"].items()
+        }
+    if res.get("items") is not None:
+        res["items"] = _ensure_responses_object_properties(res["items"])
+    return res
+
+
+def convert_tools_to_openai_responses(tools: Any) -> List[Dict[str, Any]]:
+    """
+    Converts tool declarations into OpenAI Responses API function tool format:
+    [{"type": "function", "name": ..., "description": ..., "parameters": ..., "strict": False}].
+    """
+    if not tools:
+        return []
+
+    responses_tools: List[Dict[str, Any]] = []
+    for item in convert_tools_to_openai(tools):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function" and isinstance(item.get("function"), dict):
+            fn = item["function"]
+            params = fn.get("parameters")
+            if isinstance(params, dict):
+                params = _ensure_responses_object_properties(params)
+            else:
+                params = {"type": "object", "properties": {}}
+            strict = fn.get("strict")
+            if strict is None:
+                strict = False
+            responses_tools.append(
+                {
+                    "type": "function",
+                    "name": fn.get("name", ""),
+                    "description": fn.get("description", ""),
+                    "parameters": params,
+                    "strict": bool(strict),
+                }
+            )
+        elif item.get("type") == "function" and "name" in item:
+            flat_tool = dict(item)
+            params = flat_tool.get("parameters")
+            if isinstance(params, dict):
+                flat_tool["parameters"] = _ensure_responses_object_properties(params)
+            if "strict" not in flat_tool or flat_tool["strict"] is None:
+                flat_tool["strict"] = False
+            responses_tools.append(flat_tool)
+    return responses_tools
+
+
+def _is_responses_unsupported_error(err: Exception) -> bool:
+    """
+    Returns True when an HTTP error on turn 1 indicates the upstream endpoint
+    does not support the stateful OpenAI Responses API.
+    """
+    err_str = str(err)
+    return any(f"HTTP error {code}" in err_str for code in (400, 404, 405, 422, 501))
+
+
+def _is_expired_response_id_error(err: Exception) -> bool:
+    """
+    Returns True when an HTTP error on a chained Responses API turn indicates
+    that previous_response_id is expired, unknown, or no longer stored.
+    """
+    err_str = str(err)
+    if "HTTP error 400" not in err_str and "HTTP error 404" not in err_str:
+        return False
+    lower = err_str.lower()
+    return any(
+        token in lower
+        for token in ("previous_response_id", "not found", "expired", "does not exist")
+    )
+
+
 class ProxyChatSession(BaseChatSession):
     def __init__(
         self,
@@ -184,19 +301,36 @@ class ProxyChatSession(BaseChatSession):
         model: str,
         system_instruction: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        responses_tools: Optional[List[Dict[str, Any]]] = None,
     ):
         self.backend = backend
         self.model = model
+        self.system_instruction = system_instruction
         self.tools = tools or []
+        self.responses_tools = (
+            responses_tools
+            if responses_tools is not None
+            else convert_tools_to_openai_responses(self.tools)
+        )
         self.messages: List[Dict[str, Any]] = []
         if system_instruction:
             self.messages.append({"role": "system", "content": system_instruction})
+        self._use_responses_api: bool = bool(
+            backend.use_stateful_api and backend._supports_responses_api
+        )
+        self._last_response_id: Optional[str] = None
+        self._session_mode: str = (
+            "stateful (responses)" if self._use_responses_api else "stateless"
+        )
 
     def has_history(self) -> bool:
         return False
 
     def get_history(self) -> List[Any]:
         return []
+
+    def get_session_mode(self) -> str:
+        return self._session_mode
 
     def get_history_stats(self) -> Dict[str, Any]:
         role_counts: Dict[str, int] = {}
@@ -284,11 +418,40 @@ class ProxyChatSession(BaseChatSession):
             if value is not None:
                 target[key] = value
 
-    def send_message_stream(
+    def _append_input_to_shadow_history(
         self, prompt_or_tool_responses: Any
-    ) -> Iterator[StreamChunk]:
+    ) -> List[Dict[str, Any]]:
+        """
+        Appends incoming user prompts or tool responses to the local shadow
+        message list (Chat Completions format) and returns the corresponding
+        Responses API delta input items for this turn.
+        """
+        delta_items: List[Dict[str, Any]] = []
         if isinstance(prompt_or_tool_responses, str):
             self.messages.append({"role": "user", "content": prompt_or_tool_responses})
+            delta_items.append({"role": "user", "content": prompt_or_tool_responses})
+        elif isinstance(prompt_or_tool_responses, ToolResponse):
+            content = (
+                prompt_or_tool_responses.response
+                if isinstance(prompt_or_tool_responses.response, str)
+                else json.dumps(prompt_or_tool_responses.response)
+            )
+            call_id = prompt_or_tool_responses.call_id or "call_0"
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": prompt_or_tool_responses.name,
+                    "content": content,
+                }
+            )
+            delta_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": content,
+                }
+            )
         elif isinstance(prompt_or_tool_responses, list):
             for i, item in enumerate(prompt_or_tool_responses):
                 if isinstance(item, ToolResponse):
@@ -306,9 +469,389 @@ class ProxyChatSession(BaseChatSession):
                             "content": content,
                         }
                     )
+                    delta_items.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": content,
+                        }
+                    )
                 elif isinstance(item, dict):
                     self.messages.append(item)
+                    if item.get("role") == "tool" and "tool_call_id" in item:
+                        delta_items.append(
+                            {
+                                "type": "function_call_output",
+                                "call_id": item["tool_call_id"],
+                                "output": str(item.get("content", "")),
+                            }
+                        )
+                    else:
+                        delta_items.append(dict(item))
+        elif isinstance(prompt_or_tool_responses, dict):
+            self.messages.append(prompt_or_tool_responses)
+            delta_items.append(dict(prompt_or_tool_responses))
+        return delta_items
 
+    def _send_responses_stream(
+        self, delta_input: List[Dict[str, Any]]
+    ) -> Iterator[StreamChunk]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "input": delta_input,
+            "store": True,
+            "stream": True,
+        }
+        if self.system_instruction:
+            payload["instructions"] = self.system_instruction
+        if self.responses_tools:
+            payload["tools"] = self.responses_tools
+        if self._last_response_id:
+            payload["previous_response_id"] = self._last_response_id
+
+        logger.info(
+            f"ProxyChatSession: POST /responses (model={self.model}, "
+            f"chained={bool(self._last_response_id)})"
+        )
+        resp = self.backend._make_request("/responses", data=payload, stream=True)
+
+        accumulated_text = ""
+        accumulated_thought = ""
+        saw_responses_event = False
+        candidate_response_id: Optional[str] = None
+        completed_response_id: Optional[str] = None
+        final_usage: Optional[TokenUsage] = None
+        function_calls: Dict[int, Dict[str, Any]] = {}
+        item_id_to_index: Dict[str, int] = {}
+        call_id_to_index: Dict[str, int] = {}
+
+        def _get_or_create_fn_entry(
+            out_idx: Optional[int],
+            item_id: Optional[str],
+            call_id: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            resolved_idx: Optional[int] = None
+            if item_id and item_id in item_id_to_index:
+                resolved_idx = item_id_to_index[item_id]
+            elif call_id and call_id in call_id_to_index:
+                resolved_idx = call_id_to_index[call_id]
+            elif isinstance(out_idx, int) and not isinstance(out_idx, bool):
+                resolved_idx = out_idx
+            if resolved_idx is None:
+                resolved_idx = max(function_calls.keys()) + 1 if function_calls else 0
+            if resolved_idx not in function_calls:
+                function_calls[resolved_idx] = {
+                    "item_id": item_id,
+                    "call_id": None,
+                    "name": "",
+                    "arguments": "",
+                    "args_dict": None,
+                }
+            entry = function_calls[resolved_idx]
+            if item_id:
+                item_id_to_index[item_id] = resolved_idx
+                entry["item_id"] = item_id
+            if call_id:
+                call_id_to_index[call_id] = resolved_idx
+                entry["call_id"] = call_id
+            return entry
+
+        def _set_fn_arguments(
+            entry: Dict[str, Any],
+            raw_args: Any,
+            is_delta: bool = False,
+            is_final: bool = False,
+        ) -> None:
+            if isinstance(raw_args, dict):
+                if raw_args:
+                    if is_final or entry["args_dict"] is None:
+                        entry["args_dict"] = dict(raw_args)
+                    else:
+                        entry["args_dict"].update(raw_args)
+                return
+            if not isinstance(raw_args, str) or not raw_args:
+                return
+            if is_delta:
+                current = entry.get("arguments", "")
+                if current.strip() == "{}" and raw_args.lstrip().startswith("{"):
+                    entry["arguments"] = raw_args
+                else:
+                    entry["arguments"] = current + raw_args
+            else:
+                if raw_args.strip() and (
+                    raw_args.strip() != "{}"
+                    or not (entry.get("arguments") or "").strip()
+                ):
+                    entry["arguments"] = raw_args
+
+        sse_stream = self.backend._read_sse_stream(resp)
+        try:
+            for event_data in sse_stream:
+                if not isinstance(event_data, dict):
+                    continue
+                event_type = event_data.get("type", "")
+                if event_type.startswith("response."):
+                    saw_responses_event = True
+
+                if event_type == "response.created":
+                    resp_obj = event_data.get("response")
+                    if isinstance(resp_obj, dict) and resp_obj.get("id"):
+                        candidate_response_id = str(resp_obj["id"])
+
+                elif event_type == "response.output_text.delta":
+                    text_chunk = event_data.get("delta") or ""
+                    if text_chunk:
+                        accumulated_text += text_chunk
+                        yield StreamChunk(text=text_chunk)
+
+                elif event_type in (
+                    "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.delta",
+                ):
+                    thought_chunk = event_data.get("delta") or ""
+                    if thought_chunk:
+                        accumulated_thought += thought_chunk
+                        yield StreamChunk(thought=thought_chunk)
+
+                elif event_type == "response.output_item.added":
+                    item = event_data.get("item")
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        out_idx = event_data.get("output_index")
+                        item_id = item.get("id")
+                        call_id = item.get("call_id")
+                        entry = _get_or_create_fn_entry(out_idx, item_id, call_id)
+                        if not entry.get("call_id") and item_id:
+                            entry["call_id"] = item_id
+                        if item.get("name"):
+                            entry["name"] = self._merge_streamed_function_name(
+                                entry.get("name", ""), item["name"]
+                            )
+                        _set_fn_arguments(
+                            entry, item.get("arguments"), is_delta=False, is_final=False
+                        )
+
+                elif event_type == "response.function_call_arguments.delta":
+                    entry = _get_or_create_fn_entry(
+                        event_data.get("output_index"),
+                        event_data.get("item_id"),
+                        event_data.get("call_id"),
+                    )
+                    _set_fn_arguments(
+                        entry, event_data.get("delta"), is_delta=True, is_final=False
+                    )
+
+                elif event_type == "response.function_call_arguments.done":
+                    entry = _get_or_create_fn_entry(
+                        event_data.get("output_index"),
+                        event_data.get("item_id"),
+                        event_data.get("call_id"),
+                    )
+                    _set_fn_arguments(
+                        entry,
+                        event_data.get("arguments"),
+                        is_delta=False,
+                        is_final=True,
+                    )
+                    if event_data.get("name"):
+                        entry["name"] = event_data["name"]
+
+                elif event_type == "response.output_item.done":
+                    item = event_data.get("item")
+                    if isinstance(item, dict):
+                        if item.get("type") == "function_call":
+                            out_idx = event_data.get("output_index")
+                            item_id = item.get("id")
+                            call_id = item.get("call_id")
+                            entry = _get_or_create_fn_entry(out_idx, item_id, call_id)
+                            if not entry.get("call_id") and item_id:
+                                entry["call_id"] = item_id
+                            if item.get("name"):
+                                entry["name"] = item["name"]
+                            _set_fn_arguments(
+                                entry,
+                                item.get("arguments"),
+                                is_delta=False,
+                                is_final=True,
+                            )
+                        elif item.get("type") == "message" and not accumulated_text:
+                            content_parts = item.get("content") or []
+                            fallback_text = "".join(
+                                p.get("text", "")
+                                for p in content_parts
+                                if isinstance(p, dict)
+                                and p.get("type") in ("output_text", "text")
+                            )
+                            if fallback_text:
+                                accumulated_text += fallback_text
+                                yield StreamChunk(text=fallback_text)
+
+                elif event_type == "response.completed":
+                    resp_obj = event_data.get("response")
+                    if isinstance(resp_obj, dict):
+                        if resp_obj.get("id"):
+                            completed_response_id = str(resp_obj["id"])
+                        elif candidate_response_id:
+                            completed_response_id = candidate_response_id
+                        parsed_usage = _parse_openai_responses_usage(
+                            resp_obj.get("usage")
+                        )
+                        if parsed_usage is not None:
+                            final_usage = parsed_usage
+                        if isinstance(resp_obj.get("output"), list):
+                            had_function_calls = bool(function_calls)
+                            for idx, out_item in enumerate(resp_obj["output"]):
+                                if not isinstance(out_item, dict):
+                                    continue
+                                if out_item.get("type") == "function_call":
+                                    item_id = out_item.get("id")
+                                    call_id = out_item.get("call_id")
+                                    if not had_function_calls:
+                                        entry = _get_or_create_fn_entry(
+                                            idx, item_id, call_id
+                                        )
+                                        if not entry.get("call_id") and item_id:
+                                            entry["call_id"] = item_id
+                                        entry["name"] = out_item.get("name", "")
+                                        _set_fn_arguments(
+                                            entry,
+                                            out_item.get("arguments"),
+                                            is_delta=False,
+                                            is_final=True,
+                                        )
+                                    else:
+                                        matched_idx: Optional[int] = None
+                                        if item_id and item_id in item_id_to_index:
+                                            matched_idx = item_id_to_index[item_id]
+                                        elif call_id and call_id in call_id_to_index:
+                                            matched_idx = call_id_to_index[call_id]
+                                        elif idx in function_calls:
+                                            matched_idx = idx
+                                        if matched_idx is not None:
+                                            entry = function_calls[matched_idx]
+                                            if call_id:
+                                                entry["call_id"] = call_id
+                                                call_id_to_index[call_id] = matched_idx
+                                            if out_item.get("name") and not entry.get(
+                                                "name"
+                                            ):
+                                                entry["name"] = out_item["name"]
+                                            _set_fn_arguments(
+                                                entry,
+                                                out_item.get("arguments"),
+                                                is_delta=False,
+                                                is_final=True,
+                                            )
+                                elif (
+                                    out_item.get("type") == "message"
+                                    and not accumulated_text
+                                ):
+                                    content_parts = out_item.get("content") or []
+                                    fallback_text = "".join(
+                                        p.get("text", "")
+                                        for p in content_parts
+                                        if isinstance(p, dict)
+                                        and p.get("type") in ("output_text", "text")
+                                    )
+                                    if fallback_text:
+                                        accumulated_text += fallback_text
+                                        yield StreamChunk(text=fallback_text)
+                    elif candidate_response_id:
+                        completed_response_id = candidate_response_id
+                    # OpenAI Responses SSE does not emit [DONE]; stop reading
+                    # immediately so keep-alive connections never block on EOF.
+                    break
+
+                elif event_type == "response.incomplete":
+                    resp_obj = event_data.get("response")
+                    if isinstance(resp_obj, dict):
+                        parsed_usage = _parse_openai_responses_usage(
+                            resp_obj.get("usage")
+                        )
+                        if parsed_usage is not None:
+                            final_usage = parsed_usage
+                    break
+
+                elif event_type in ("response.failed", "error"):
+                    err_obj = event_data.get("error")
+                    if err_obj is None and isinstance(event_data.get("response"), dict):
+                        err_obj = event_data["response"].get("error")
+                    if isinstance(err_obj, dict):
+                        err_msg = err_obj.get("message") or str(err_obj)
+                    else:
+                        err_msg = str(
+                            err_obj or event_data.get("message") or "Unknown error"
+                        )
+                    raise RuntimeError(f"ProxyAPI Responses error: {err_msg}")
+        finally:
+            sse_stream.close()
+
+        if not saw_responses_event and not accumulated_text and not function_calls:
+            raise RuntimeError(
+                "ProxyAPI HTTP error 400: /responses returned no Responses API events"
+            )
+
+        if completed_response_id:
+            self._last_response_id = completed_response_id
+            self._session_mode = "stateful (responses)"
+
+        completed_tool_calls: List[ToolCall] = []
+        if function_calls:
+            for idx in sorted(function_calls.keys()):
+                fn_info = function_calls[idx]
+                fn_name = (fn_info.get("name") or "").strip()
+                if not fn_name:
+                    continue
+                call_id = fn_info.get("call_id") or f"call_{idx}"
+                if isinstance(fn_info.get("args_dict"), dict) and fn_info["args_dict"]:
+                    args_dict = dict(fn_info["args_dict"])
+                else:
+                    args_str = fn_info.get("arguments", "")
+                    if args_str.strip():
+                        try:
+                            parsed = json.loads(args_str)
+                            args_dict = (
+                                parsed
+                                if isinstance(parsed, dict)
+                                else {"input": parsed}
+                            )
+                        except Exception:
+                            args_dict = {"raw": args_str}
+                    else:
+                        args_dict = {}
+                completed_tool_calls.append(
+                    ToolCall(
+                        name=fn_name,
+                        args=args_dict,
+                        call_id=call_id,
+                    )
+                )
+        tc_summary = [(tc.name, sorted(tc.args.keys())) for tc in completed_tool_calls]
+        logger.info(
+            f"ProxyChatSession: /responses finished (id={completed_response_id}, "
+            f"tool_calls={len(completed_tool_calls)}, calls={tc_summary})"
+        )
+        if completed_tool_calls:
+            yield StreamChunk(tool_calls=completed_tool_calls, usage=final_usage)
+        elif final_usage is not None:
+            yield StreamChunk(usage=final_usage)
+
+        # Mirror assistant turn into local shadow history for stats & fallback
+        asst_msg: Dict[str, Any] = {"role": "assistant"}
+        if accumulated_text:
+            asst_msg["content"] = accumulated_text
+        if completed_tool_calls:
+            asst_msg["tool_calls"] = [
+                {
+                    "id": tc.call_id or f"call_{i}",
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": json.dumps(tc.args)},
+                }
+                for i, tc in enumerate(completed_tool_calls)
+            ]
+        if accumulated_text or completed_tool_calls:
+            self.messages.append(asst_msg)
+
+    def _send_chat_completions_stream(self) -> Iterator[StreamChunk]:
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": list(self.messages),
@@ -317,6 +860,10 @@ class ProxyChatSession(BaseChatSession):
         if self.tools:
             payload["tools"] = self.tools
 
+        logger.info(
+            f"ProxyChatSession: POST /chat/completions (model={self.model}, "
+            f"messages={len(self.messages)})"
+        )
         resp = self.backend._make_stream_request("/chat/completions", payload)
 
         accumulated_text = ""
@@ -403,6 +950,58 @@ class ProxyChatSession(BaseChatSession):
         if accumulated_text or completed_tool_calls:
             self.messages.append(asst_msg)
 
+    def send_message_stream(
+        self, prompt_or_tool_responses: Any
+    ) -> Iterator[StreamChunk]:
+        delta_input = self._append_input_to_shadow_history(prompt_or_tool_responses)
+
+        if (
+            self._use_responses_api
+            and self._last_response_id is None
+            and not self.backend._supports_responses_api
+        ):
+            self._use_responses_api = False
+            self._session_mode = "stateless"
+
+        if self._use_responses_api:
+            chunks_yielded = False
+            try:
+                for chunk in self._send_responses_stream(delta_input):
+                    chunks_yielded = True
+                    yield chunk
+                return
+            except RuntimeError as e:
+                if not chunks_yielded:
+                    if (
+                        self._last_response_id is None
+                        and _is_responses_unsupported_error(e)
+                    ):
+                        logger.info(
+                            "ProxyAPI endpoint does not support /responses; "
+                            "falling back to stateless /chat/completions."
+                        )
+                        self.backend._supports_responses_api = False
+                        self._use_responses_api = False
+                        self._session_mode = "stateless"
+                        yield from self._send_chat_completions_stream()
+                        return
+                    if (
+                        self._last_response_id is not None
+                        and _is_expired_response_id_error(e)
+                    ):
+                        logger.warning(
+                            "ProxyAPI previous_response_id rejected or expired; "
+                            "falling back to stateless /chat/completions with shadow history."
+                        )
+                        self._use_responses_api = False
+                        self._last_response_id = None
+                        self._session_mode = "stateless"
+                        yield from self._send_chat_completions_stream()
+                        return
+                raise
+
+        yield from self._send_chat_completions_stream()
+
 
 class ProxyBackend(BaseClient):
     def __init__(
@@ -411,6 +1010,7 @@ class ProxyBackend(BaseClient):
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        use_stateful_api: Optional[bool] = None,
     ):
         self.config = config or {}
         if api_key is None and config:
@@ -418,6 +1018,10 @@ class ProxyBackend(BaseClient):
         self.api_key = api_key
         self._last_usage: Optional[TokenUsage] = None
         self._supports_stream_usage = True
+        self.use_stateful_api: bool = resolve_use_stateful_api(
+            explicit=use_stateful_api, backend_config=self.config
+        )
+        self._supports_responses_api: bool = self.use_stateful_api
 
         self.api_version = (
             str(self.config.get("api_version") or DEFAULT_API_VERSION)
@@ -500,12 +1104,15 @@ class ProxyBackend(BaseClient):
         done_sentinel = object()
 
         def parse_event(event_text: str):
+            event_name = None
             data_lines = []
             for raw_event_line in event_text.splitlines():
                 event_line = raw_event_line.rstrip("\r")
                 if not event_line or event_line.startswith(":"):
                     continue
-                if event_line.startswith("data:"):
+                if event_line.startswith("event:"):
+                    event_name = event_line[6:].strip() or None
+                elif event_line.startswith("data:"):
                     data_lines.append(event_line[5:].lstrip())
 
             if not data_lines:
@@ -515,7 +1122,10 @@ class ProxyBackend(BaseClient):
             if data_str == "[DONE]":
                 return done_sentinel
             try:
-                return json.loads(data_str)
+                parsed = json.loads(data_str)
+                if event_name and isinstance(parsed, dict) and "type" not in parsed:
+                    parsed["type"] = event_name
+                return parsed
             except json.JSONDecodeError:
                 return None
 
@@ -667,9 +1277,11 @@ class ProxyBackend(BaseClient):
         config: Optional[Any] = None,
     ) -> BaseChatSession:
         openai_tools = convert_tools_to_openai(tools)
+        responses_tools = convert_tools_to_openai_responses(tools)
         return ProxyChatSession(
             backend=self,
             model=model,
             system_instruction=system_instruction,
             tools=openai_tools,
+            responses_tools=responses_tools,
         )

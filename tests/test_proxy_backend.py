@@ -11,12 +11,13 @@ sys.path.insert(
 )
 
 from google.genai import types
-from vimini.common.backends.base import StreamChunk, ToolCall, ToolResponse
+from vimini.common.backends.base import StreamChunk, TokenUsage, ToolCall, ToolResponse
 from vimini.common.backends.proxy_backend import (
     ProxyBackend,
     ProxyChatSession,
     convert_schema_to_openai,
     convert_tools_to_openai,
+    convert_tools_to_openai_responses,
 )
 from vimini.common.backends import get_backend
 
@@ -264,7 +265,7 @@ def test_proxy_backend_read_sse_stream_stops_on_done_event():
 
 
 def test_proxy_chat_session_streaming_and_tools():
-    backend = ProxyBackend()
+    backend = ProxyBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="gpt-4o",
         system_instruction="System prompt",
@@ -359,7 +360,7 @@ def test_proxy_chat_session_streaming_and_tools():
 
 
 def test_proxy_chat_session_preserves_provider_tool_metadata():
-    backend = ProxyBackend()
+    backend = ProxyBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="gemini-via-openai-proxy",
         tools=[{"name": "git_grep", "parameters": {}}],
@@ -428,7 +429,7 @@ def test_proxy_chat_session_preserves_provider_tool_metadata():
 
 
 def test_proxy_chat_session_preserves_metadata_for_sparse_tool_call_index():
-    backend = ProxyBackend()
+    backend = ProxyBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="gemini-via-openai-proxy",
         tools=[{"name": "git_grep", "parameters": {}}],
@@ -498,7 +499,7 @@ def test_proxy_chat_session_preserves_metadata_for_sparse_tool_call_index():
 
 
 def test_proxy_chat_session_deduplicates_repeated_tool_call_name():
-    backend = ProxyBackend()
+    backend = ProxyBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="openai-compatible-model",
         tools=[{"name": "read_file", "parameters": {}}],
@@ -618,3 +619,614 @@ def test_get_backend_factory_resolves_proxy_backend():
     assert isinstance(backend, ProxyBackend)
     assert backend.base_url == "https://api.proxy.com"
     assert backend.api_base_url == "https://api.proxy.com/v1"
+
+
+# --- Phase 2: OpenAI Responses API (Stateful Sessions & Fallback) Tests ---
+
+
+def _encode_sse_events(events):
+    parts = []
+    for ev in events:
+        if isinstance(ev, tuple):
+            ev_name, payload = ev
+            parts.append(
+                f"event: {ev_name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+            )
+        else:
+            parts.append(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+    return io.BytesIO(b"".join(parts))
+
+
+def test_convert_tools_to_openai_responses():
+    genai_tool = types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(
+                name="read_file",
+                description="Reads a file",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"filepath": types.Schema(type=types.Type.STRING)},
+                    required=["filepath"],
+                ),
+            )
+        ]
+    )
+    nested_dict = {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "Lists files",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    converted = convert_tools_to_openai_responses([genai_tool, nested_dict])
+    assert len(converted) == 2
+    assert converted[0] == {
+        "type": "function",
+        "name": "read_file",
+        "description": "Reads a file",
+        "parameters": {
+            "type": "object",
+            "properties": {"filepath": {"type": "string"}},
+            "required": ["filepath"],
+        },
+        "strict": False,
+    }
+    assert converted[1] == {
+        "type": "function",
+        "name": "list_dir",
+        "description": "Lists files",
+        "parameters": {"type": "object", "properties": {}},
+        "strict": False,
+    }
+
+
+def test_proxy_responses_api_multiturn_chaining_tools_and_usage():
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(
+        model="gpt-5",
+        system_instruction="Be concise.",
+        tools=[{"name": "read_file", "description": "Read", "parameters": {}}],
+    )
+    assert session.get_session_mode() == "stateful (responses)"
+
+    # Turn 1: reasoning + text + streamed function call + usage
+    turn1_stream = _encode_sse_events(
+        [
+            {"type": "response.created", "response": {"id": "resp_1"}},
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "delta": "Inspecting file...",
+            },
+            ("response.output_text.delta", {"delta": "Let me read it."}),
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_item_1",
+                    "type": "function_call",
+                    "call_id": "call_abc",
+                    "name": "read_file",
+                    "arguments": "",
+                },
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_item_1",
+                "delta": '{"filepath":',
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_item_1",
+                "delta": ' "a.py"}',
+            },
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_item_1",
+                    "type": "function_call",
+                    "call_id": "call_abc",
+                    "name": "read_file",
+                    "arguments": '{"filepath": "a.py"}',
+                },
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 90,
+                        "total_tokens": 590,
+                        "input_tokens_details": {"cached_tokens": 100},
+                        "output_tokens_details": {"reasoning_tokens": 40},
+                    },
+                },
+            },
+        ]
+    )
+
+    # Turn 2: tool output delta -> final answer
+    turn2_stream = _encode_sse_events(
+        [
+            {"type": "response.created", "response": {"id": "resp_2"}},
+            {"type": "response.output_text.delta", "delta": "File contains hello."},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_2",
+                    "usage": {
+                        "input_tokens": 620,
+                        "output_tokens": 25,
+                        "total_tokens": 645,
+                        "input_tokens_details": {"cached_tokens": 480},
+                    },
+                },
+            },
+        ]
+    )
+
+    # Turn 3: follow-up user prompt delta
+    turn3_stream = _encode_sse_events(
+        [
+            {"type": "response.created", "response": {"id": "resp_3"}},
+            {"type": "response.output_text.delta", "delta": "Done!"},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_3",
+                    "usage": {"input_tokens": 700, "output_tokens": 10},
+                },
+            },
+        ]
+    )
+
+    recorded = []
+    streams = iter([turn1_stream, turn2_stream, turn3_stream])
+
+    def fake_make_request(endpoint, data=None, stream=False):
+        recorded.append((endpoint, dict(data or {})))
+        return next(streams)
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        chunks1 = list(session.send_message_stream("Read a.py"))
+        chunks2 = list(
+            session.send_message_stream(
+                [ToolResponse(name="read_file", response="hello", call_id="call_abc")]
+            )
+        )
+        chunks3 = list(session.send_message_stream("Thanks"))
+
+    # Verify Turn 1 chunks & payload
+    assert chunks1[0].thought == "Inspecting file..."
+    assert chunks1[1].text == "Let me read it."
+    assert chunks1[2].tool_calls == [
+        ToolCall(name="read_file", args={"filepath": "a.py"}, call_id="call_abc")
+    ]
+    assert chunks1[2].usage == TokenUsage(
+        input_tokens=500,
+        output_tokens=90,
+        thought_tokens=40,
+        cache_read_tokens=100,
+        total_tokens=590,
+    )
+    ep1, p1 = recorded[0]
+    assert ep1 == "/responses"
+    assert p1["instructions"] == "Be concise."
+    assert p1["store"] is True
+    assert p1["stream"] is True
+    assert "previous_response_id" not in p1
+    assert p1["input"] == [{"role": "user", "content": "Read a.py"}]
+    assert p1["tools"][0]["type"] == "function"
+    assert p1["tools"][0]["name"] == "read_file"
+
+    # Verify Turn 2 sent ONLY the function_call_output delta + previous_response_id
+    assert chunks2[0].text == "File contains hello."
+    assert chunks2[1].usage == TokenUsage(
+        input_tokens=620,
+        output_tokens=25,
+        cache_read_tokens=480,
+        total_tokens=645,
+    )
+    ep2, p2 = recorded[1]
+    assert ep2 == "/responses"
+    assert p2["previous_response_id"] == "resp_1"
+    assert p2["input"] == [
+        {"type": "function_call_output", "call_id": "call_abc", "output": "hello"}
+    ]
+
+    # Verify Turn 3 sent ONLY the new user prompt delta + previous_response_id
+    assert chunks3[0].text == "Done!"
+    ep3, p3 = recorded[2]
+    assert ep3 == "/responses"
+    assert p3["previous_response_id"] == "resp_2"
+    assert p3["input"] == [{"role": "user", "content": "Thanks"}]
+
+    # Shadow history stats remain accurate
+    assert session.get_session_mode() == "stateful (responses)"
+    stats = session.get_history_stats()
+    assert stats["message_count"] == 6
+    assert stats["role_counts"] == {"user": 2, "assistant": 3, "tool": 1}
+
+
+def test_proxy_responses_api_turn1_404_falls_back_and_sticks():
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="local-model", system_instruction="Sys")
+
+    endpoints_called = []
+    chat_payloads = []
+
+    def fake_make_request(endpoint, data=None, stream=False):
+        endpoints_called.append(endpoint)
+        if endpoint == "/responses":
+            raise RuntimeError("ProxyAPI HTTP error 404: Not Found")
+        chat_payloads.append(dict(data or {}))
+        return io.BytesIO(
+            b'data: {"choices": [{"delta": {"content": "stateless reply"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        chunks1 = list(session.send_message_stream("Hello"))
+        chunks2 = list(session.send_message_stream("Follow up"))
+
+        # New session on the same backend should skip /responses immediately
+        session2 = backend.create_chat(model="local-model")
+        assert session2.get_session_mode() == "stateless"
+        chunks3 = list(session2.send_message_stream("Hi again"))
+
+    assert chunks1[0].text == "stateless reply"
+    assert chunks2[0].text == "stateless reply"
+    assert chunks3[0].text == "stateless reply"
+    assert backend._supports_responses_api is False
+    assert session.get_session_mode() == "stateless"
+
+    # /responses was probed only once
+    assert endpoints_called == [
+        "/responses",
+        "/chat/completions",
+        "/chat/completions",
+        "/chat/completions",
+    ]
+    # User message was NOT duplicated on fallback
+    assert chat_payloads[0]["messages"] == [
+        {"role": "system", "content": "Sys"},
+        {"role": "user", "content": "Hello"},
+    ]
+
+
+def test_proxy_responses_api_auth_error_does_not_disable_stateful_support():
+    backend = ProxyBackend(api_key="bad-key", use_stateful_api=True)
+    session = backend.create_chat(model="gpt-5")
+
+    with (
+        patch.object(
+            backend,
+            "_make_request",
+            side_effect=RuntimeError("ProxyAPI HTTP error 401: Unauthorized"),
+        ),
+        pytest.raises(RuntimeError, match="HTTP error 401"),
+    ):
+        list(session.send_message_stream("Hello"))
+
+    assert backend._supports_responses_api is True
+    assert session.get_session_mode() == "stateful (responses)"
+
+
+def test_proxy_responses_api_expired_previous_response_id_recovers_with_shadow_history():
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="gpt-5", system_instruction="Sys")
+
+    turn1_stream = _encode_sse_events(
+        [
+            {"type": "response.output_text.delta", "delta": "First reply"},
+            {"type": "response.completed", "response": {"id": "resp_expired"}},
+        ]
+    )
+    fallback_stream = io.BytesIO(
+        b'data: {"choices": [{"delta": {"content": "Recovered reply"}}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    recorded = []
+
+    def fake_make_request(endpoint, data=None, stream=False):
+        recorded.append((endpoint, dict(data or {})))
+        if endpoint == "/responses" and "previous_response_id" not in (data or {}):
+            return turn1_stream
+        if (
+            endpoint == "/responses"
+            and data.get("previous_response_id") == "resp_expired"
+        ):
+            raise RuntimeError(
+                "ProxyAPI HTTP error 400: previous_response_id 'resp_expired' not found"
+            )
+        return fallback_stream
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        c1 = list(session.send_message_stream("Turn 1"))
+        c2 = list(session.send_message_stream("Turn 2"))
+
+    assert c1[0].text == "First reply"
+    assert c2[0].text == "Recovered reply"
+    assert session.get_session_mode() == "stateless"
+    # Backend capability remains True for other/future sessions
+    assert backend._supports_responses_api is True
+
+    # Fallback call replayed full shadow history without duplicating Turn 2
+    ep_fallback, payload_fallback = recorded[2]
+    assert ep_fallback == "/chat/completions"
+    assert payload_fallback["messages"] == [
+        {"role": "system", "content": "Sys"},
+        {"role": "user", "content": "Turn 1"},
+        {"role": "assistant", "content": "First reply"},
+        {"role": "user", "content": "Turn 2"},
+    ]
+
+
+def test_proxy_responses_api_failed_event_preserves_last_response_id():
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="gpt-5")
+
+    turn1_stream = _encode_sse_events(
+        [
+            {"type": "response.output_text.delta", "delta": "OK"},
+            {"type": "response.completed", "response": {"id": "resp_good"}},
+        ]
+    )
+    turn2_failed_stream = _encode_sse_events(
+        [
+            {"type": "response.created", "response": {"id": "resp_bad"}},
+            {
+                "type": "response.failed",
+                "response": {"error": {"message": "server exploded"}},
+            },
+        ]
+    )
+
+    streams = iter([turn1_stream, turn2_failed_stream])
+    with patch.object(
+        backend, "_make_request", side_effect=lambda *a, **kw: next(streams)
+    ):
+        list(session.send_message_stream("Turn 1"))
+        assert session._last_response_id == "resp_good"
+        with pytest.raises(RuntimeError, match="server exploded"):
+            list(session.send_message_stream("Turn 2"))
+
+    # Failed response ID must NOT overwrite the last valid completed ID
+    assert session._last_response_id == "resp_good"
+
+
+def test_proxy_responses_api_stops_immediately_on_response_completed():
+    """
+    OpenAI /v1/responses does not emit [DONE]; the session must break out of
+    the SSE stream on response.completed and close the socket without waiting
+    for EOF on keep-alive HTTP connections.
+    """
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="gpt-5")
+
+    closed = {"flag": False}
+
+    class KeepAliveStream:
+        def __init__(self):
+            self._lines = iter(
+                [
+                    b"event: response.output_text.delta\n",
+                    b'data: {"type": "response.output_text.delta", "delta": "Hi"}\n',
+                    b"\n",
+                    b"event: response.completed\n",
+                    b'data: {"type": "response.completed", "response": {"id": "resp_ka", "usage": {"input_tokens": 10, "output_tokens": 2}}}\n',
+                    b"\n",
+                ]
+            )
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            try:
+                return next(self._lines)
+            except StopIteration:
+                raise AssertionError(
+                    "Stream reader must not wait for EOF after response.completed"
+                )
+
+        def close(self):
+            closed["flag"] = True
+
+    with patch.object(backend, "_make_request", return_value=KeepAliveStream()):
+        chunks = list(session.send_message_stream("Hello"))
+
+    assert closed["flag"] is True
+    assert chunks[0].text == "Hi"
+    assert chunks[1].usage == TokenUsage(
+        input_tokens=10, output_tokens=2, total_tokens=12
+    )
+    assert session._last_response_id == "resp_ka"
+
+
+def test_convert_tools_to_openai_responses_preserves_empty_object_properties():
+    from vimini.common.backends.base import FunctionDeclaration, Schema, Tool, Type
+
+    tool = Tool(
+        function_declarations=[
+            FunctionDeclaration(name="build_code", parameters=Schema(type=Type.OBJECT)),
+            FunctionDeclaration(
+                name="fix_format",
+                parameters=Schema(type=Type.OBJECT, properties={}),
+            ),
+        ]
+    )
+    converted = convert_tools_to_openai_responses([tool])
+    assert converted[0]["parameters"] == {"type": "object", "properties": {}}
+    assert converted[1]["parameters"] == {"type": "object", "properties": {}}
+
+
+def test_proxy_responses_api_empty_non_responses_stream_falls_back():
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="proxy-model")
+
+    def fake_make_request(endpoint, data=None, stream=False):
+        if endpoint == "/responses":
+            return io.BytesIO(b'{"unexpected": true}')
+        return io.BytesIO(
+            b'data: {"choices": [{"delta": {"content": "fallback ok"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        chunks = list(session.send_message_stream("Hi"))
+
+    assert chunks[0].text == "fallback ok"
+    assert session.get_session_mode() == "stateless"
+    assert backend._supports_responses_api is False
+
+
+def test_proxy_responses_api_ignores_empty_tool_name_and_backfills_from_completed():
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="gpt-5")
+
+    stream = _encode_sse_events(
+        [
+            {"type": "response.created", "response": {"id": "resp_bf"}},
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "fc_item_1", "type": "function_call"},
+            },
+            {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"id": "fc_item_empty", "type": "function_call"},
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_bf",
+                    "output": [
+                        {
+                            "id": "fc_item_1",
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": '{"filepath": "README.md"}',
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+    with patch.object(backend, "_make_request", return_value=stream):
+        chunks = list(session.send_message_stream("Read README.md"))
+    assert chunks[0].tool_calls == [
+        ToolCall(name="read_file", args={"filepath": "README.md"}, call_id="call_1")
+    ]
+
+
+def test_proxy_responses_api_preserves_args_on_mismatched_index_empty_done_and_dict_args():
+    """
+    Regression tests for Responses API function call argument edge cases:
+    - Mismatched output_index between output_item.added and arguments.delta (matched via item_id)
+    - Placeholder arguments='{}' in output_item.added followed by deltas
+    - Empty arguments='' in .done events must not erase streamed arguments
+    - Dict-typed arguments in Responses-compatible proxies
+    """
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=True)
+    session = backend.create_chat(model="gpt-5")
+
+    stream = _encode_sse_events(
+        [
+            {"type": "response.created", "response": {"id": "resp_edge"}},
+            {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "id": "fc_item_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": "{}",
+                },
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_item_1",
+                "delta": '{"filepath":',
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_item_1",
+                "delta": ' "README.md"}',
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "item_id": "fc_item_1",
+                "arguments": "",
+            },
+            {
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "id": "fc_item_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": "",
+                },
+            },
+            {
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": {
+                    "id": "fc_item_2",
+                    "type": "function_call",
+                    "call_id": "call_2",
+                    "name": "git_grep",
+                    "arguments": {"pattern": "create_chat"},
+                },
+            },
+            {
+                "type": "response.completed",
+                "response": {"id": "resp_edge"},
+            },
+        ]
+    )
+
+    with patch.object(backend, "_make_request", return_value=stream):
+        chunks = list(session.send_message_stream("Inspect files"))
+
+    assert chunks[0].tool_calls == [
+        ToolCall(name="read_file", args={"filepath": "README.md"}, call_id="call_1"),
+        ToolCall(name="git_grep", args={"pattern": "create_chat"}, call_id="call_2"),
+    ]
+
+
+def test_convert_tools_to_openai_responses_sets_strict_false_for_agent_tools():
+    from vimini.agent.chat import get_agent_tools
+
+    converted = convert_tools_to_openai_responses(get_agent_tools())
+    assert len(converted) > 0
+    for tool in converted:
+        assert tool["type"] == "function"
+        assert tool["strict"] is False
+        assert tool["parameters"]["type"] == "object"
+        assert "properties" in tool["parameters"]
+
+    # Explicit strict=True is preserved
+    explicit = convert_tools_to_openai_responses(
+        [
+            {
+                "type": "function",
+                "function": {"name": "f", "strict": True, "parameters": {}},
+            }
+        ]
+    )
+    assert explicit[0]["strict"] is True

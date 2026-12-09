@@ -28,6 +28,7 @@ CHAT_NOTIFICATION_CHOICES = ("Off", "Terminal Bell", "aplay")
 DEFAULT_CHAT_NOTIFICATION = "Off"
 
 DEFAULT_MANAGE_TERMINAL_TITLE = False
+DEFAULT_USE_STATEFUL_API = True
 
 DEFAULT_UI_CONFIG = {
     "thinking_color": "DarkGray",
@@ -242,6 +243,26 @@ def get_global_review_max_turns(config=None):
     return DEFAULT_REVIEW_MAX_TURNS
 
 
+def normalize_use_stateful_api(
+    value, field_label="Global configuration 'use_stateful_api'"
+):
+    """
+    Normalizes use_stateful_api to a boolean (True/False), or returns None
+    if value is None. Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in ("on", "true", "yes", "1"):
+            return True
+        if stripped in ("off", "false", "no", "0"):
+            return False
+    raise ValueError(f"{field_label} must be a boolean")
+
+
 def create_default_global_config(default_model=None, api_key_file=None):
     """
     Generates a default v1 configuration dictionary.
@@ -251,6 +272,7 @@ def create_default_global_config(default_model=None, api_key_file=None):
         "chat_interaction": DEFAULT_CHAT_INTERACTION,
         "chat_notification": DEFAULT_CHAT_NOTIFICATION,
         "manage_terminal_title": DEFAULT_MANAGE_TERMINAL_TITLE,
+        "use_stateful_api": DEFAULT_USE_STATEFUL_API,
         "backends": {
             DEFAULT_BACKEND: {
                 "api": "genai",
@@ -361,6 +383,15 @@ def validate_global_config(config):
                     f"must be less than 'max_tokens' ({resolved_max_tokens})"
                 )
 
+        if (
+            "use_stateful_api" in backend_info
+            and backend_info["use_stateful_api"] is not None
+        ):
+            backend_info["use_stateful_api"] = normalize_use_stateful_api(
+                backend_info["use_stateful_api"],
+                field_label=f"Backend '{name}' 'use_stateful_api'",
+            )
+
     ui = config.get("ui")
     if ui is not None:
         if not isinstance(ui, dict):
@@ -392,6 +423,10 @@ def validate_global_config(config):
     ):
         config["manage_terminal_title"] = normalize_manage_terminal_title(
             config["manage_terminal_title"]
+        )
+    if "use_stateful_api" in config and config["use_stateful_api"] is not None:
+        config["use_stateful_api"] = normalize_use_stateful_api(
+            config["use_stateful_api"]
         )
     return config
 
@@ -588,6 +623,46 @@ def get_global_manage_terminal_title(config=None):
             except ValueError:
                 pass
     return DEFAULT_MANAGE_TERMINAL_TITLE
+
+
+def get_global_use_stateful_api(config=None):
+    """
+    Returns whether Vimini should prefer stateful server-side chat APIs when
+    supported (bool), defaulting to DEFAULT_USE_STATEFUL_API (True).
+    """
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_USE_STATEFUL_API
+    if isinstance(config, dict):
+        val = config.get("use_stateful_api")
+        if val is not None:
+            try:
+                normalized = normalize_use_stateful_api(val)
+                if normalized is not None:
+                    return normalized
+            except ValueError:
+                pass
+    return DEFAULT_USE_STATEFUL_API
+
+
+def backend_use_stateful_api(backend_config, global_config=None):
+    """
+    Resolves whether a backend should use stateful server-side chat APIs.
+    An explicit per-backend 'use_stateful_api' setting takes precedence over
+    the global 'use_stateful_api' setting (which defaults to True).
+    """
+    if isinstance(backend_config, dict):
+        val = backend_config.get("use_stateful_api")
+        if val is not None:
+            try:
+                normalized = normalize_use_stateful_api(val)
+                if normalized is not None:
+                    return normalized
+            except ValueError:
+                pass
+    return get_global_use_stateful_api(global_config)
 
 
 def get_default_backend_config(config):

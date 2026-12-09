@@ -18,6 +18,7 @@ from vimini.common.config import (
     CHAT_NOTIFICATION_CHOICES,
     DEFAULT_CHAT_NOTIFICATION,
     DEFAULT_MANAGE_TERMINAL_TITLE,
+    DEFAULT_USE_STATEFUL_API,
     MIN_ANTHROPIC_THINKING_BUDGET_TOKENS,
     DEFAULT_REVIEW_MAX_TURNS,
     MIN_REVIEW_MAX_TURNS,
@@ -29,7 +30,9 @@ from vimini.common.config import (
     get_global_review_max_turns,
     normalize_review_max_turns,
     get_global_manage_terminal_title,
+    get_global_use_stateful_api,
     get_global_config_path,
+    normalize_use_stateful_api,
     parse_positive_int,
     save_global_config,
     set_global_config,
@@ -233,6 +236,22 @@ def _draw_global_config_listing(config_data, config_path=None):
         lines,
         line_map,
         "    # Manage Terminal Title when inside a project (On or Off)",
+    )
+    raw_use_stateful = config_data.get("use_stateful_api")
+    if raw_use_stateful is not None:
+        use_stateful_disp = "On" if get_global_use_stateful_api(config_data) else "Off"
+    else:
+        use_stateful_disp = "On (default)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  use_stateful_api = {use_stateful_disp}",
+        ("global", "use_stateful_api"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Use stateful server-side chat APIs when supported (stores turns on provider servers; On or Off)",
     )
     if "active_backend" in config_data:
         active_backend = config_data.get("active_backend", "")
@@ -527,6 +546,15 @@ def edit_global_config_option():
             util.display_message(f"Set 'manage_terminal_title' to '{disp}'.")
             return
 
+        if kind == "global" and target[1] == "use_stateful_api":
+            current = get_global_use_stateful_api(_VIMINI_PENDING_GLOBAL_CONFIG)
+            next_val = not current
+            _VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] = next_val
+            _refresh_global_config_buffer(win, line_num, col)
+            disp = "On" if next_val else "Off"
+            util.display_message(f"Set 'use_stateful_api' to '{disp}'.")
+            return
+
         if kind == "global" and target[1] == "active_backend":
             util.display_message(
                 "active_backend is deprecated and ignored; press 'd' to delete it."
@@ -571,6 +599,11 @@ def edit_global_config_option():
                     # The API version is applied by the backend, so it is never
                     # stored as part of the configured base URL.
                     new_val = strip_api_version(new_val)
+                elif field == "use_stateful_api":
+                    new_val = normalize_use_stateful_api(
+                        new_val,
+                        field_label=f"Backend '{backend_name}' 'use_stateful_api'",
+                    )
                 elif field in ("max_tokens", "thinking_budget_tokens"):
                     new_val = parse_positive_int(
                         new_val, field, backend_name=backend_name
@@ -752,6 +785,10 @@ def delete_or_clear_global_config_option():
             )
             _refresh_global_config_buffer(win, line_num, col)
             util.display_message("Reset 'manage_terminal_title' to default ('Off').")
+        elif kind == "global" and target[1] == "use_stateful_api":
+            _VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] = DEFAULT_USE_STATEFUL_API
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message("Reset 'use_stateful_api' to default ('On').")
         else:
             util.display_message(
                 "default_backend cannot be cleared; select another backend instead."
