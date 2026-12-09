@@ -491,3 +491,145 @@ tool-output improvements across the codebase:
 - **Targeted edit tool**: Pair compaction with a search-and-replace edit tool
   (in addition to full-file `apply_patch`) to avoid storing repeated full-file
   copies inside assistant `tool_use` history.
+
+---
+
+## Optional Stateful Server-Side Chat Sessions
+
+### Motivation
+
+Vimini's multi-turn chat sessions (`:ViminiChat` and `:ViminiReview`) currently
+maintain conversation history purely client-side and communicate with stateless
+HTTP endpoints (`/chat/completions`, `/messages`, and `generateContent`). On
+every user turn and every tool-call round-trip, the agent process serializes
+and re-uploads the full accumulated conversation history.
+
+When a provider offers a stateful server-side conversation API (such as
+OpenAI's Responses API with `previous_response_id` or Google's Gemini
+Interactions API with `previous_interaction_id`), sending only the new turn or
+tool-output delta reduces request payload size, simplifies tool-call chaining,
+and lets the server manage turn state while preserving automatic fallback to
+stateless endpoints for proxies and providers that do not support stateful
+sessions.
+
+### Goals & Design Principles
+
+- **Enabled by default, easy to opt out**: Add a global `use_stateful_api`
+  boolean option in `~/.var/vimini/config.json` defaulting to `true` (so users
+  with Zero Data Retention or privacy requirements can disable server-side
+  storage globally, with optional per-backend overrides).
+- **Transparent capability detection & fallback**: Never break existing
+  OpenAI-compatible proxies (Ollama, vLLM, LiteLLM, custom gateways) or older
+  SDKs. Probe lazily on turn 1 and silently fall back to stateless endpoints
+  with sticky caching when unsupported.
+- **Shadow local history for resilience and telemetry**: Mirror turns locally
+  even while running statefully so `:ViminiStatus` history metrics remain
+  accurate, mid-session expired server IDs can recover by replaying statelessly,
+  and future `/compact` flows can start a fresh server chain cleanly.
+- **Scope to multi-turn chat**: Apply stateful APIs to `create_chat()` sessions
+  (`:ViminiChat`, `:ViminiReview`); keep one-shot calls (`commit`, `code`)
+  stateless.
+
+### Configuration & UI
+
+- **Global configuration (`python3/vimini/common/config.py`)**:
+  - `DEFAULT_USE_STATEFUL_API = True`
+  - `use_stateful_api` top-level boolean in `~/.var/vimini/config.json`
+    (normalized via `normalize_use_stateful_api()`, accessed via
+    `get_global_use_stateful_api()`, validated in `validate_global_config()`,
+    included in `create_default_global_config()`).
+  - Optional per-backend `use_stateful_api` override inside `backends.<name>`
+    taking precedence over the global default when explicitly specified.
+- **Guided editor (`:ViminiGlobalConfig` in `python3/vimini/config.py`)**:
+  - Display `use_stateful_api = On (default)` / `On` / `Off` with a clear note
+    that stateful server APIs store conversation state on provider servers when
+    supported.
+  - Toggle via `<Enter>` and reset to default (`On`) via `d`.
+- **Backend factory (`python3/vimini/common/backends/__init__.py`)**:
+  - Resolve effective `use_stateful_api` in `get_backend()` and pass it to
+    `ProxyBackend`, `GenAIBackend`, and `AnthropicBackend`.
+
+### Backend-by-Backend Design
+
+1. **`openai` / `ProxyBackend` (`python3/vimini/common/backends/proxy_backend.py`) — OpenAI Responses API (`/v1/responses`)**
+   - **Turn 1**: `POST /responses` with `model`, `instructions` (from
+     `system_instruction`), `tools` (flat function tool format via
+     `convert_tools_to_openai_responses()`), `input`, `store: true`, and
+     `stream: true`.
+   - **Subsequent turns & tool round-trips**: Pass
+     `previous_response_id: self._last_response_id`, `instructions`, `tools`,
+     and only the delta `input` (new user prompt or
+     `[{"type": "function_call_output", "call_id": ..., "output": ...}]`).
+   - **SSE streaming & usage**: Parse Responses API events
+     (`response.created`, `response.output_text.delta`, reasoning deltas,
+     `response.output_item.added`, `response.function_call_arguments.delta`,
+     `response.output_item.done`, `response.completed`, `response.failed` /
+     `error`), and map `usage` (`input_tokens`, `output_tokens`,
+     `input_tokens_details.cached_tokens`,
+     `output_tokens_details.reasoning_tokens`) into `TokenUsage`.
+   - **Capability fallback**: Track `_supports_responses_api` on `ProxyBackend`
+     (mirroring `_supports_stream_usage`). If turn 1 fails before any output
+     with HTTP 404, 405, 501, or a 400/422 rejecting `/responses` / `store` /
+     `previous_response_id`, cache `_supports_responses_api = False` and
+     transparently retry on `/chat/completions`.
+   - **Mid-session recovery**: Maintain a local shadow `self.messages` copy; if
+     a chained turn fails with an expired/missing `previous_response_id`,
+     switch the session to stateless `/chat/completions` and replay the shadow
+     history.
+
+2. **`genai` / `GenAIBackend` (`python3/vimini/common/backends/genai_backend.py`) — Gemini Interactions API**
+   - Feature-detect at runtime: require both `use_stateful_api=True` and
+     `hasattr(self.client, "interactions")`.
+   - Chain turns via `previous_interaction_id` with delta text and
+     `function_result` payloads; fall back cleanly to `client.chats.create(...)`
+     when the SDK lacks `interactions` or the endpoint/model rejects it.
+
+3. **`anthropic` / `AnthropicBackend` (`python3/vimini/common/backends/anthropic_backend.py`)**
+   - Anthropic's `/v1/messages` API is stateless; remain on
+     `AnthropicChatSession` without extra probes (pair with explicit prompt
+     caching from the compaction plan above).
+
+### Edge Cases, Privacy & Observability
+
+- **Failed or aborted streams**: Only advance `_last_response_id` /
+  `_last_interaction_id` once a response finishes cleanly so subsequent turns
+  never chain off an incomplete server response.
+- **Privacy / data retention**: Document in `README.md`, `doc/vimini.txt`, and
+  `:ViminiGlobalConfig` that stateful endpoints persist turns server-side and
+  can be disabled via `"use_stateful_api": false`.
+- **Telemetry (`:ViminiStatus`)**: Add `get_session_mode()` on
+  `BaseChatSession` (e.g., `"stateful (responses)"`, `"stateful (interactions)"`,
+  or `"stateless"`), expose it in `ChatSession.get_status_snapshot()`, and
+  display it in `python3/vimini/status.py`.
+
+### Implementation Plan
+
+1. **Phase 1 — Configuration, Backend Plumbing & Telemetry**
+   - Add `use_stateful_api` global config (default `True`) and optional
+     per-backend override in `python3/vimini/common/config.py`.
+   - Expose `use_stateful_api` in `:ViminiGlobalConfig`
+     (`python3/vimini/config.py`).
+   - Propagate `use_stateful_api` in `python3/vimini/common/backends/__init__.py`
+     and backend constructors; add `get_session_mode()` to `BaseChatSession`
+     and surface it in `ChatSession` and `:ViminiStatus`.
+2. **Phase 2 — OpenAI Responses API (`ProxyBackend`)**
+   - Implement Responses API tool schema conversion, SSE parser, usage parser,
+     `previous_response_id` delta chaining, local shadow history, turn-1
+     capability fallback, and mid-session expired-ID recovery.
+3. **Phase 3 — Gemini Interactions API (`GenAIBackend`)**
+   - Implement runtime `client.interactions` detection,
+     `previous_interaction_id` chaining, tool-response deltas, and fallback to
+     `client.chats.create(...)`.
+4. **Phase 4 — Tests & Documentation**
+   - Add unit tests for config defaults/validation/UI, Responses API streaming,
+     tool calls, fallback stickiness, mid-session recovery, usage extraction,
+     Gemini capability detection/fallback, and `:ViminiStatus` display.
+   - Update `README.md` and `doc/vimini.txt`.
+
+### Open Questions / Future Extensions
+
+- **OpenAI Conversations API**: Evaluate migrating from `previous_response_id`
+  chaining to explicit `conversations` objects if server-side cleanup or shared
+  instruction inheritance becomes advantageous.
+- **Session teardown cleanup**: Optionally allow best-effort server-side
+  deletion of stored responses when a chat session is terminated.
