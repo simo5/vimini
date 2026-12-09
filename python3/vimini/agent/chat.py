@@ -655,6 +655,7 @@ class ChatSession(CommSession):
         self.user_turns = 0
         self.system_prompt_chars = 0
         self.tool_count = 0
+        self.session_mode = "stateless"
         self._history_stats = {
             "message_count": 0,
             "approx_chars": 0,
@@ -662,21 +663,36 @@ class ChatSession(CommSession):
         }
         self.set_state("idle")
 
-    def _refresh_history_stats(self):
-        if self.session is None or not hasattr(self.session, "get_history_stats"):
+    def _refresh_session_mode(self):
+        if self.session is None or not hasattr(self.session, "get_session_mode"):
             return
         try:
-            stats = self.session.get_history_stats()
-            if isinstance(stats, dict) and isinstance(stats.get("message_count"), int):
-                clean_stats = {
-                    "message_count": int(stats.get("message_count", 0)),
-                    "approx_chars": int(stats.get("approx_chars", 0)),
-                    "role_counts": dict(stats.get("role_counts") or {}),
-                }
+            mode = self.session.get_session_mode()
+            if isinstance(mode, str) and mode:
                 with self._telemetry_lock:
-                    self._history_stats = clean_stats
+                    self.session_mode = mode
         except Exception:
             pass
+
+    def _refresh_history_stats(self):
+        if self.session is None:
+            return
+        if hasattr(self.session, "get_history_stats"):
+            try:
+                stats = self.session.get_history_stats()
+                if isinstance(stats, dict) and isinstance(
+                    stats.get("message_count"), int
+                ):
+                    clean_stats = {
+                        "message_count": int(stats.get("message_count", 0)),
+                        "approx_chars": int(stats.get("approx_chars", 0)),
+                        "role_counts": dict(stats.get("role_counts") or {}),
+                    }
+                    with self._telemetry_lock:
+                        self._history_stats = clean_stats
+            except Exception:
+                pass
+        self._refresh_session_mode()
 
     def get_status_snapshot(self):
         snap = super().get_status_snapshot()
@@ -684,6 +700,7 @@ class ChatSession(CommSession):
             snap["user_turns"] = self.user_turns
             snap["system_prompt_chars"] = self.system_prompt_chars
             snap["tool_count"] = self.tool_count
+            snap["session_mode"] = self.session_mode
             snap["history"] = dict(self._history_stats)
         return snap
 
@@ -1122,6 +1139,11 @@ class ChatSession(CommSession):
                 if self.chat_history is not None:
                     kwargs["history"] = self.chat_history
                 self.session = self.client.chats.create(**kwargs)
+            self._refresh_session_mode()
+            logger.info(
+                f"Chat[{req_id}]: session created (backend={self.backend_name}, "
+                f"model={model}, mode={self.session_mode})"
+            )
 
         commit_mode = (
             bool(params.get("commit_mode", False))

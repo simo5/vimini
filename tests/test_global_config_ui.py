@@ -50,6 +50,7 @@ def test_draw_global_config_listing_contains_backends():
     assert "chat_notification = Off (default)" in text
     assert "manage_terminal_title = Off (default)" in text
     assert "review_max_turns = 30 (default)" in text
+    assert "use_stateful_api = On (default)" in text
     assert "active_backend" not in text
     assert "> UI PREFERENCES" in text
     assert "thinking_color = DarkGray (default)" in text
@@ -62,6 +63,7 @@ def test_draw_global_config_listing_contains_backends():
     assert ("global", "chat_notification") in line_map.values()
     assert ("global", "manage_terminal_title") in line_map.values()
     assert ("global", "review_max_turns") in line_map.values()
+    assert ("global", "use_stateful_api") in line_map.values()
     assert ("backend", "Proxy") in line_map.values()
     assert ("backend_field", "Proxy", "default_model") in line_map.values()
 
@@ -597,3 +599,68 @@ def test_edit_and_reset_global_review_max_turns_option():
         config.delete_or_clear_global_config_option()
         assert "review_max_turns" not in config._VIMINI_PENDING_GLOBAL_CONFIG
         mock_msg.assert_called_with("Reset 'review_max_turns' to default (30).")
+
+
+def test_edit_and_reset_global_use_stateful_api_option():
+    import vim
+    from vimini import config
+
+    config._VIMINI_PENDING_GLOBAL_CONFIG = _sample_global_config()
+    mock_win = MagicMock()
+    mock_win.cursor = (1, 0)
+    mock_win.buffer = MockBuffer()
+
+    with (
+        patch.object(vim.current, "window", mock_win),
+        patch(
+            "vimini.config._get_global_target_at_cursor",
+            return_value=("global", "use_stateful_api"),
+        ),
+        patch("vimini.config._refresh_global_config_buffer"),
+        patch("vimini.util.display_message") as mock_msg,
+    ):
+        # Default is On -> toggle to Off
+        config.edit_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] is False
+        mock_msg.assert_called_with("Set 'use_stateful_api' to 'Off'.")
+
+        # Toggle Off -> On
+        config.edit_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] is True
+        mock_msg.assert_called_with("Set 'use_stateful_api' to 'On'.")
+
+        # Set to False then reset with 'd'
+        config._VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] = False
+        config.delete_or_clear_global_config_option()
+        assert config._VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] is True
+        mock_msg.assert_called_with("Reset 'use_stateful_api' to default ('On').")
+
+
+def test_edit_backend_use_stateful_api_field_parses_boolean():
+    import vim
+    from vimini import config
+
+    cfg = _sample_global_config()
+    cfg["backends"]["Proxy"]["use_stateful_api"] = True
+    config._VIMINI_PENDING_GLOBAL_CONFIG = cfg
+    mock_win = MagicMock()
+    mock_win.cursor = (1, 0)
+    mock_win.buffer = MockBuffer()
+
+    with (
+        patch.object(vim.current, "window", mock_win),
+        patch(
+            "vimini.config._get_global_target_at_cursor",
+            return_value=("backend_field", "Proxy", "use_stateful_api"),
+        ),
+        patch.object(vim, "eval", return_value="false"),
+        patch("vimini.config._refresh_global_config_buffer"),
+        patch("vimini.util.display_message"),
+    ):
+        config.edit_global_config_option()
+        assert (
+            config._VIMINI_PENDING_GLOBAL_CONFIG["backends"]["Proxy"][
+                "use_stateful_api"
+            ]
+            is False
+        )

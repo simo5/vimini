@@ -13,6 +13,7 @@ from vimini.common.backends.base import (
     ToolCall,
     ToolResponse,
     measure_payload_chars,
+    resolve_use_stateful_api,
     safe_int,
 )
 from vimini.common.config import (
@@ -666,12 +667,16 @@ class AnthropicBackend(BaseClient):
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        use_stateful_api: Optional[bool] = None,
     ):
         self.config = config or {}
         if api_key is None and config:
             api_key = load_backend_api_key(config)
         self.api_key = api_key
         self._last_usage: Optional[TokenUsage] = None
+        self.use_stateful_api: bool = resolve_use_stateful_api(
+            explicit=use_stateful_api, backend_config=self.config
+        )
 
         self.api_version = (
             str(self.config.get("api_version") or DEFAULT_API_VERSION)

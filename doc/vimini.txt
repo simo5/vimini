@@ -39,10 +39,10 @@ COMMANDS                                                    *vimini-commands*
 
 *:ViminiStatus*
     Opens a live read-only telemetry buffer (`Vimini Status`) showing agent
-    server health, active chat sessions (token counts, prompt cache hits,
-    conversation history size, tool activity, and response timings), active
-    background jobs (code, review, commit, ripgrep), and recent completed
-    jobs.
+    server health, active chat sessions (API mode such as stateless or
+    stateful, token counts, prompt cache hits, conversation history size,
+    tool activity, and response timings), active background jobs (code,
+    review, commit, ripgrep), and recent completed jobs.
     Keybindings in the status buffer:
     r: Refresh telemetry immediately.
     <CR>: Jump to the Vim buffer for the selected session or job.
@@ -57,5 +57,15 @@ g:vimini_user_name
         let g:vimini_user_name = 'Alice'
     <
     Default: 'Vim User'
+
+Global config (~/.var/vimini/config.json, editable via :ViminiGlobalConfig):
+
+use_stateful_api
+    Boolean (default: true). When enabled, multi-turn chat sessions prefer
+    stateful server-side APIs when supported (OpenAI Responses API with
+    previous_response_id or Gemini Interactions API with
+    previous_interaction_id) and automatically fall back to stateless
+    endpoints when unsupported. Set to false globally or per backend to
+    disable server-side turn storage.
 
 ==============================================================================

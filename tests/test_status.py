@@ -204,7 +204,7 @@ def test_anthropic_backend_extracts_usage_with_cache_normalization_and_history_s
 
 
 def test_proxy_backend_stream_usage_and_stream_options_fallback():
-    backend = ProxyBackend(api_key="sk-test")
+    backend = ProxyBackend(api_key="sk-test", use_stateful_api=False)
     session = backend.create_chat(model="gpt-4o", system_instruction="System prompt")
 
     sse_events = [
@@ -275,6 +275,7 @@ def test_chat_session_telemetry_snapshot_tracks_tokens_caches_history_and_tools(
 
     mock_backend_chat = MagicMock()
     mock_backend_chat.has_history.return_value = False
+    mock_backend_chat.get_session_mode.return_value = "stateful (responses)"
     mock_backend_chat.get_history_stats.return_value = {
         "message_count": 4,
         "approx_chars": 4096,
@@ -324,6 +325,7 @@ def test_chat_session_telemetry_snapshot_tracks_tokens_caches_history_and_tools(
     assert snap["project_name"] == "myrepo"
     assert snap["backend"] == "Anthropic"
     assert snap["model"] == "claude-sonnet"
+    assert snap["session_mode"] == "stateful (responses)"
     assert snap["user_turns"] == 1
     assert snap["api_calls"] == 2
     assert snap["total_usage"]["input_tokens"] == 4600
@@ -540,6 +542,7 @@ def test_build_status_lines_full_snapshot_and_job_line_map():
                 "project_name": "vimini",
                 "backend": "Anthropic",
                 "model": "claude-sonnet",
+                "session_mode": "stateless",
                 "state": "idle",
                 "state_detail": "",
                 "state_since": now - 15,
@@ -628,6 +631,7 @@ def test_build_status_lines_full_snapshot_and_job_line_map():
     assert "Cache R: 40.0k (80.0%)" in text
     assert "Active Chat Sessions (1)" in text
     assert "[3] Chat (vimini)" in text
+    assert "Anthropic / claude-sonnet [stateless]" in text
     assert "Buf #14" in text
     assert "18.5k tok (last prompt)" in text
     assert "History: 18 msgs (100.0 KB)" in text

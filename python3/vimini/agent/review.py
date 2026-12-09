@@ -820,10 +820,12 @@ class ReviewSession(CommSession):
                 "message": "All reviews completed and saved.",
             }
             if any_limit_reached:
-                result["message"] = f"All reviews completed with warnings (reached maximum limit of {max_turns} turns)."
+                result["message"] = (
+                    f"All reviews completed with warnings (reached maximum limit of {max_turns} turns)."
+                )
                 result["limit_reached"] = True
 
-            self.send_response(req_id, conn, result)
+            self.send_response(req_id, conn, result=result)
         except Exception as e:
             logger.error(
                 f"Error in batch ReviewSession for req_id {req_id}: {e}", exc_info=True
@@ -922,7 +924,7 @@ class ReviewSession(CommSession):
                 result["limit_reached"] = True
                 result["max_turns"] = max_turns
 
-            self.send_response(req_id, conn, result)
+            self.send_response(req_id, conn, result=result)
         except Exception as e:
             logger.error(
                 f"Error in ReviewSession for req_id {req_id}: {e}", exc_info=True
