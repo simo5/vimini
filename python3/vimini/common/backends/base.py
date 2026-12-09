@@ -68,11 +68,115 @@ class ToolResponse:
     call_id: Optional[str] = None
 
 
+def safe_int(value: Any) -> int:
+    """
+    Safely coerces a provider numeric field to a non-negative int.
+    Ignores booleans, None, and non-numeric objects (e.g., mocks).
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value))
+    return 0
+
+
+def estimate_tokens_from_chars(char_count: int) -> int:
+    """Lightweight heuristic token estimate (~4 characters per token)."""
+    if char_count <= 0:
+        return 0
+    return max(1, char_count // 4)
+
+
+def measure_payload_chars(obj: Any) -> int:
+    """
+    Cheaply estimates the serialized character size of nested message payloads
+    (strings, dicts, lists, or SDK content objects) without full JSON encoding.
+    """
+    if obj is None:
+        return 0
+    if isinstance(obj, str):
+        return len(obj)
+    if isinstance(obj, bytes):
+        return len(obj)
+    if isinstance(obj, (int, float, bool)):
+        return len(str(obj))
+    if isinstance(obj, dict):
+        total = 0
+        for k, v in obj.items():
+            total += len(k) if isinstance(k, str) else len(str(k))
+            total += measure_payload_chars(v)
+        return total
+    if isinstance(obj, (list, tuple)):
+        return sum(measure_payload_chars(item) for item in obj)
+    # SDK objects (e.g., google.genai.types.Content / Part)
+    parts = getattr(obj, "parts", None)
+    if isinstance(parts, (list, tuple)):
+        return sum(measure_payload_chars(p) for p in parts)
+    total = 0
+    text = getattr(obj, "text", None)
+    if isinstance(text, str):
+        total += len(text)
+    fc = getattr(obj, "function_call", None)
+    if fc is not None:
+        name = getattr(fc, "name", None)
+        if isinstance(name, str):
+            total += len(name)
+        args = getattr(fc, "args", None)
+        if args is not None:
+            total += measure_payload_chars(args)
+    fr = getattr(obj, "function_response", None)
+    if fr is not None:
+        name = getattr(fr, "name", None)
+        if isinstance(name, str):
+            total += len(name)
+        resp = getattr(fr, "response", None)
+        if resp is not None:
+            total += measure_payload_chars(resp)
+    return total
+
+
+@dataclass
+class TokenUsage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    total_tokens: int = 0
+    estimated: bool = False
+
+    def has_data(self) -> bool:
+        return any(
+            (
+                self.input_tokens,
+                self.output_tokens,
+                self.thought_tokens,
+                self.cache_read_tokens,
+                self.cache_creation_tokens,
+                self.total_tokens,
+            )
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "thought_tokens": self.thought_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_creation_tokens": self.cache_creation_tokens,
+            "total_tokens": self.total_tokens,
+            "estimated": self.estimated,
+        }
+
+
 @dataclass
 class StreamChunk:
     text: str = ""
     thought: str = ""
     tool_calls: List[ToolCall] = field(default_factory=list)
+    usage: Optional[TokenUsage] = None
 
 
 class BaseChatSession(ABC):
@@ -99,8 +203,28 @@ class BaseChatSession(ABC):
         """
         pass
 
+    def get_history_stats(self) -> Dict[str, Any]:
+        """
+        Returns lightweight local statistics about the current conversation history:
+        {
+            "message_count": int,
+            "approx_chars": int,
+            "role_counts": Dict[str, int],
+        }
+        """
+        return {"message_count": 0, "approx_chars": 0, "role_counts": {}}
+
 
 class BaseClient(ABC):
+    _last_usage: Optional[TokenUsage] = None
+
+    def get_last_usage(self) -> Optional[TokenUsage]:
+        """
+        Returns the TokenUsage recorded by the most recent non-streaming
+        generate_content call on this client, if available.
+        """
+        return getattr(self, "_last_usage", None)
+
     @abstractmethod
     def list_models(self) -> List[Dict[str, Any]]:
         """

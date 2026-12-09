@@ -1,5 +1,5 @@
 import vim
-import os, subprocess, time, io, logging, inspect, json
+import os, subprocess, time, io, logging, inspect, json, traceback
 import threading
 import queue
 from vimini.common.genai import (
@@ -184,7 +184,8 @@ def send_channel_request(req_dict, silent=False):
             display_message("Error: Agent server channel is not open.", error=True)
         return False
     try:
-        log_info(f"Sending channel request: {req_dict}")
+        if not (isinstance(req_dict, dict) and req_dict.get("method") == "status"):
+            log_info(f"Sending channel request: {req_dict}")
         safe_json = json.dumps(req_dict, default=to_str)
         vim.command(
             f"call ch_sendexpr(g:vimini_channel, json_decode({json.dumps(safe_json)}))"
@@ -208,8 +209,9 @@ def get_client():
     if _GENAI_CLIENT is None:
         api_key = get_api_key()
         if not api_key:
-            vim.command(
-                "echoerr '[Vimini] API key not found. Please store it in ~/.config/gemini.token'"
+            display_message(
+                "API key not found. Please store it in ~/.config/gemini.token",
+                error=True,
             )
             return None
         try:
@@ -218,7 +220,7 @@ def get_client():
             _GENAI_CLIENT = create_genai_client(api_key=api_key)
             vim.command("echo ''")  # Clear the message
         except Exception as e:
-            vim.command(f"echoerr '[Vimini] Error creating API client: {e}'")
+            report_exception("Error creating API client", e)
             return None
     return _GENAI_CLIENT
 
@@ -561,8 +563,53 @@ def log_info(message):
         _LOGGER.info(str(message))
 
 
+def log_exception(context="Error", exc=None):
+    """Writes an exception and its full traceback to the logger if enabled."""
+    if not _LOGGER:
+        return
+    tb_text = traceback.format_exc()
+    if not tb_text or tb_text.strip() == "NoneType: None":
+        if exc is not None:
+            tb_text = "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            )
+        else:
+            tb_text = ""
+    err_summary = f"{type(exc).__name__}: {exc}" if exc is not None else "Unknown error"
+    if tb_text:
+        _LOGGER.error(f"{context}: {err_summary}\n{tb_text.rstrip()}")
+    else:
+        _LOGGER.error(f"{context}: {err_summary}")
+
+
+def report_exception(context="Error", exc=None):
+    """
+    Logs the full traceback via the configured logger (if enabled) and shows a
+    single-line error message in Vim's status/command line noting that the full
+    traceback is in the log. Never raises back into Vim.
+    """
+    log_exception(context=context, exc=exc)
+    short_err = " ".join(str(exc).split()) if exc is not None else "Unknown error"
+    if len(short_err) > 120:
+        short_err = short_err[:117] + "..."
+
+    status_msg = f"{context}: {short_err} (full traceback in log)"
+    try:
+        display_message(status_msg, error=True, log=False)
+    except Exception:
+        try:
+            safe_msg = (
+                f"[Vimini] {status_msg}".replace("'", '"')
+                .replace("\n", " ")
+                .replace("\r", "")
+            )
+            vim.command(f"echohl ErrorMsg | echomsg '{safe_msg}' | echohl None")
+        except Exception:
+            pass
+
+
 def display_message(
-    message, error=False, history=False, filename=None, line_number=None
+    message, error=False, history=False, filename=None, line_number=None, log=True
 ):
     """
     Displays a message to the user in the Vim command line.
@@ -602,7 +649,8 @@ def display_message(
     if error:
         command = "echoerr"
         # Copy the error message to the logger if it's enabled.
-        log_info(f"ERROR: {log_context}{message}")
+        if log:
+            log_info(f"ERROR: {log_context}{message}")
     elif history:
         command = "echom"
     else:
@@ -617,7 +665,7 @@ def display_message(
         # For transient messages, redraw to show them immediately without a 'Press ENTER' prompt.
         if not error and not history:
             vim.command("redraw")
-    except vim.error as e:
+    except Exception as e:
         # Fallback in case the vim command fails. This is unlikely but good practice.
         print(f"Vimini Fallback: {full_message} (vim.command failed: {e})")
         log_info(
@@ -981,106 +1029,12 @@ def append_job_summary(buffer_num, job_id, prompt, context_files):
 
 
 def show_status():
-    log_info("show_status()")
-    # Find buffer
-    buf = None
-    target_name = _STATUS_BUFFER_NAME
+    from vimini import status
 
-    # Iterate buffers to find by name
-    for b in vim.buffers:
-        # b.name is full path. We check basename.
-        if b.name and os.path.basename(b.name) == target_name:
-            buf = b
-            break
-
-    if buf:
-        # Check if visible in current tab
-        win_nr = int(vim.eval(f"bufwinnr({buf.number})"))
-        if win_nr != -1:
-            vim.command(f"{win_nr}wincmd w")
-        else:
-            # If hidden or in another tab, we split in current tab
-            new_split()
-            vim.command(f"buffer {buf.number}")
-    else:
-        new_split()
-        safe_name = target_name.replace(" ", "\\ ")
-        vim.command(f"file {safe_name}")
-        vim.command("setlocal buftype=nofile")
-        vim.command("setlocal bufhidden=hide")
-        vim.command("setlocal noswapfile")
-        vim.command("setlocal filetype=text")
-        # Add autocmd to restart timer when window is re-entered
-        vim.command(
-            "autocmd BufWinEnter <buffer> call ViminiInternalStartStatusTimer()"
-        )
-        buf = vim.current.buffer
-
-    update_status_buffer()
-    vim.command("call ViminiInternalStartStatusTimer()")
+    status.show_status()
 
 
 def update_status_buffer():
-    # Find buffer
-    buf = None
-    target_name = _STATUS_BUFFER_NAME
-    for b in vim.buffers:
-        if b.name and os.path.basename(b.name) == target_name:
-            buf = b
-            break
+    from vimini import status
 
-    if not buf:
-        vim.command("call ViminiInternalStopStatusTimer()")
-        return
-
-    # Check visibility
-    win_nr = int(vim.eval(f"bufwinnr({buf.number})"))
-    if win_nr == -1:
-        # If not visible in current tab, do not update, but keep timer running
-        # so it updates when we switch back to the tab with status window.
-        return
-
-    from vimini.common.config import get_global_config, get_default_backend
-
-    try:
-        cfg = get_global_config()
-        backend_name = _BACKEND or get_default_backend(cfg)
-        b_cfg = cfg.get("backends", {}).get(backend_name, {})
-        api_type = b_cfg.get("api", "genai")
-        endpoint = b_cfg.get(
-            "base_url",
-            "https://generativelanguage.googleapis.com"
-            if api_type == "genai"
-            else "N/A",
-        )
-    except Exception:
-        backend_name = _BACKEND or "Gemini"
-        api_type = "genai"
-        endpoint = "N/A"
-
-    lines = [
-        f"{_STATUS_BUFFER_NAME}",
-        "===========================",
-        f"Backend:  {backend_name} ({api_type})",
-        f"Endpoint: {endpoint}",
-        f"Model:    {_MODEL or 'default'}",
-        "",
-    ]
-    if not _ACTIVE_JOBS:
-        lines.append("No active jobs.")
-    else:
-        for job_id, callbacks in _ACTIVE_JOBS.items():
-            status = callbacks.get("status_message", "Running...")
-            job_name = _JOB_NAMES.get(job_id, "Unknown")
-            lines.append(f"Job ID: {job_id}")
-            lines.append(f"Name: {job_name}")
-            lines.append(f"Status: {status}")
-            lines.append("-" * 20)
-
-    # Update content safely
-    vim.command(f"call setbufvar({buf.number}, '&modifiable', 1)")
-    try:
-        # Replacing buffer content
-        buf[:] = lines
-    finally:
-        vim.command(f"call setbufvar({buf.number}, '&modifiable', 0)")
+    status.request_status_update()

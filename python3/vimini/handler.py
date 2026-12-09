@@ -16,6 +16,11 @@ def get_handler(req_id):
     return _ACTIVE_HANDLERS.get(str(req_id))
 
 
+def get_all_handlers():
+    """Returns a shallow copy of all currently registered channel handlers."""
+    return dict(_ACTIVE_HANDLERS)
+
+
 def unregister_handler(req_id):
     """Unregisters an active channel response handler by request ID."""
     _ACTIVE_HANDLERS.pop(str(req_id), None)

@@ -37,6 +37,17 @@ COMMANDS                                                    *vimini-commands*
     -a: Amend working tree changes into HEAD and regenerate commit message.
     [instruction]: Optional hint for the commit message generation.
 
+*:ViminiStatus*
+    Opens a live read-only telemetry buffer (`Vimini Status`) showing agent
+    server health, active chat sessions (token counts, prompt cache hits,
+    conversation history size, tool activity, and response timings), active
+    background jobs (code, review, commit, ripgrep), and recent completed
+    jobs.
+    Keybindings in the status buffer:
+    r: Refresh telemetry immediately.
+    <CR>: Jump to the Vim buffer for the selected session or job.
+    q: Close the status window.
+
 ==============================================================================
 CONFIGURATION                                           *vimini-configuration*
 

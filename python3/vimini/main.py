@@ -348,9 +348,15 @@ def handle_channel_message(msg):
     Handles JSON channel messages received from the agent server via Vim channel.
     Dispatches directly to registered BaseChannelHandler instances by request ID.
     """
-    util.log_info(f"Received channel message: {msg}")
+    if isinstance(msg, (str, bytes)):
+        try:
+            msg = json.loads(msg)
+        except Exception:
+            return
     if not isinstance(msg, dict):
         return
+    if msg.get("id") != "status":
+        util.log_info(f"Received channel message: {msg}")
 
     req_id = msg.get("id")
     error = msg.get("error")
@@ -358,12 +364,14 @@ def handle_channel_message(msg):
 
     handler = get_handler(req_id) if req_id is not None else None
     if handler is not None:
-        if error is not None:
-            handler.handle_error(error)
-        elif isinstance(result, dict):
-            handler.handle_response(result)
-        if handler.is_finished():
-            unregister_handler(req_id)
+        try:
+            if error is not None:
+                handler.handle_error(error)
+            elif isinstance(result, dict):
+                handler.handle_response(result)
+        finally:
+            if handler.is_finished():
+                unregister_handler(req_id)
         return
 
     # Fallback for unexpected or untracked error messages
@@ -522,7 +530,8 @@ def help(command_name=None):
         "    Apply changes from ViminiRipGrep buffer.",
         "",
         ":ViminiStatus",
-        "    Shows a read-only window with all currently active jobs.",
+        "    Shows a live telemetry dashboard with agent server health, active chat",
+        "    sessions (tokens, prompt caches, history size, tools), active jobs, and recent jobs.",
         "",
         ":ViminiReload",
         "    Reloads the Vimini Python code from disk for faster development iterations.",
@@ -570,4 +579,6 @@ def help(command_name=None):
 
 
 def status_command():
-    util.show_status()
+    from vimini import status
+
+    status.show_status()

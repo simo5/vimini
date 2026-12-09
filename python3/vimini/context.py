@@ -361,8 +361,7 @@ def add_all_regular_files():
             util.display_message("No new regular files found to add.", history=True)
 
     except Exception as e:
-        err_msg = str(e).replace("'", "''")
-        vim.command(f"echoerr '[Vimini] Error adding regular files: {err_msg}'")
+        util.report_exception("Error adding regular files", e)
 
 
 def toggle_context_file():
@@ -497,9 +496,7 @@ def toggle_context_file():
         win.cursor = (line_num, col)
 
     except Exception as e:
-        vim.command(
-            f"echoerr '[Vimini] Error toggling context file: {str(e).replace("'", "''")}'"
-        )
+        util.report_exception("Error toggling context file", e)
 
 
 def show_context_lists():
