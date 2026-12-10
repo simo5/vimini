@@ -17,6 +17,10 @@ SUPPORTED_API_TYPES = {"genai", "openai", "anthropic"}
 VERSIONED_API_TYPES = ("openai", "anthropic")
 DEFAULT_API_VERSION = "v1"
 
+DEFAULT_REVIEW_MAX_TURNS = 30
+MIN_REVIEW_MAX_TURNS = 1
+MAX_REVIEW_MAX_TURNS = 200
+
 CHAT_INTERACTION_CHOICES = ("Pop-up", "inline")
 DEFAULT_CHAT_INTERACTION = "Pop-up"
 
@@ -197,6 +201,47 @@ def normalize_manage_terminal_title(value):
     raise ValueError("Global configuration 'manage_terminal_title' must be a boolean")
 
 
+def normalize_review_max_turns(value):
+    """
+    Normalizes review_max_turns to an integer between MIN_REVIEW_MAX_TURNS
+    and MAX_REVIEW_MAX_TURNS, or returns None if value is None.
+    Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Global configuration 'review_max_turns' must be an integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            "Global configuration 'review_max_turns' must be an integer"
+        ) from e
+    if parsed < MIN_REVIEW_MAX_TURNS or parsed > MAX_REVIEW_MAX_TURNS:
+        raise ValueError(
+            f"Global configuration 'review_max_turns' ({parsed}) must be between {MIN_REVIEW_MAX_TURNS} and {MAX_REVIEW_MAX_TURNS}"
+        )
+    return parsed
+
+
+def get_global_review_max_turns(config=None):
+    """
+    Returns the configured global review_max_turns (int),
+    defaulting to DEFAULT_REVIEW_MAX_TURNS (30).
+    """
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_REVIEW_MAX_TURNS
+    if isinstance(config, dict) and config.get("review_max_turns") is not None:
+        try:
+            return normalize_review_max_turns(config.get("review_max_turns"))
+        except ValueError:
+            pass
+    return DEFAULT_REVIEW_MAX_TURNS
+
+
 def create_default_global_config(default_model=None, api_key_file=None):
     """
     Generates a default v1 configuration dictionary.
@@ -327,6 +372,11 @@ def validate_global_config(config):
                 )
             if val is not None and not isinstance(val, str):
                 raise ValueError(f"Global configuration 'ui.{key}' must be a string")
+
+    if "review_max_turns" in config and config["review_max_turns"] is not None:
+        config["review_max_turns"] = normalize_review_max_turns(
+            config["review_max_turns"]
+        )
 
     if "chat_interaction" in config and config["chat_interaction"] is not None:
         config["chat_interaction"] = normalize_chat_interaction(

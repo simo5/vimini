@@ -9,6 +9,57 @@ from vimini.handler import StreamBufferHandler, register_handler, unregister_han
 from vimini.common.util import get_project_config
 
 
+def resolve_review_max_turns(project_root=None):
+    """
+    Resolves the maximum tool iterations for review agents according to precedence:
+    1. Project config (review-max-turns)
+    2. Global config (review_max_turns)
+    3. Vim variable g:vimini_review_max_turns
+    4. Default (30)
+    """
+    if project_root:
+        try:
+            val = get_project_config("review-max-turns", start_dir=project_root)
+            if val is not None:
+                try:
+                    ival = int(val)
+                    if ival > 0:
+                        return ival
+                except (ValueError, TypeError):
+                    pass
+        except Exception:
+            pass
+
+    try:
+        from vimini.common.config import get_global_config
+
+        cfg = get_global_config()
+        if isinstance(cfg, dict) and cfg.get("review_max_turns") is not None:
+            try:
+                ival = int(cfg["review_max_turns"])
+                if ival > 0:
+                    return ival
+            except (ValueError, TypeError):
+                pass
+    except Exception:
+        pass
+
+    try:
+        max_turns_val = vim.eval("get(g:, 'vimini_review_max_turns', '')")
+        if (
+            isinstance(max_turns_val, (int, str))
+            and str(max_turns_val).isdigit()
+            and int(max_turns_val) > 0
+        ):
+            return int(max_turns_val)
+    except Exception:
+        pass
+
+    from vimini.common.config import DEFAULT_REVIEW_MAX_TURNS
+
+    return DEFAULT_REVIEW_MAX_TURNS
+
+
 class ReviewChannelHandler(StreamBufferHandler):
     """
     Handles channel responses from the agent server for code review requests.
@@ -640,15 +691,7 @@ def review(
                     "worktree_ref": worktree_ref,
                 },
             }
-            try:
-                max_turns_val = vim.eval("get(g:, 'vimini_review_max_turns', '')")
-                if (
-                    isinstance(max_turns_val, (int, str))
-                    and str(max_turns_val).isdigit()
-                ):
-                    req["params"]["max_turns"] = int(max_turns_val)
-            except Exception:
-                pass
+            req["params"]["max_turns"] = resolve_review_max_turns(repo_path)
 
             util.send_channel_request(req)
             return
@@ -760,12 +803,7 @@ def review(
                 "worktree_ref": worktree_ref,
             },
         }
-        try:
-            max_turns_val = vim.eval("get(g:, 'vimini_review_max_turns', '')")
-            if isinstance(max_turns_val, (int, str)) and str(max_turns_val).isdigit():
-                req["params"]["max_turns"] = int(max_turns_val)
-        except Exception:
-            pass
+        req["params"]["max_turns"] = resolve_review_max_turns(project_root)
 
         util.send_channel_request(req)
 
