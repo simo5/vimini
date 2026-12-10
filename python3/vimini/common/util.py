@@ -60,6 +60,16 @@ PROJECT_CONFIG_SCHEMA = {
         "min": 1,
         "max": 3600,
     },
+    "review-max-turns": {
+        "label": "Review Max Turns",
+        "description": (
+            "Maximum tool iterations for review agents (default fallback to global setting, range 1-200)"
+        ),
+        "default": None,
+        "type": "integer",
+        "min": 1,
+        "max": 200,
+    },
     "format-command": {
         "label": "Format Command",
         "description": "Command to format project code",
