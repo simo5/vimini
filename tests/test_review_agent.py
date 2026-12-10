@@ -10,6 +10,7 @@ sys.path.insert(
 )
 
 from vimini.agent.review import (
+    ToolResponse,
     DEFAULT_MAX_TURNS,
     _construct_review_prompt,
     _execute_review_stream,
@@ -310,6 +311,108 @@ def test_execute_review_stream_reaches_max_turns():
     # Second call (turn 1 -> turn 2 = max_turns), tool executed with limit note appended.
     # Third call (turn 2 -> turn 3 > max_turns), loop breaks before tool execution.
     assert mock_chat.send_message_stream.call_count == 3
+    assert mock_session.limit_reached is True
+    assert any(
+        "Review stopped: Maximum tool iteration limit (2) reached" in str(c)
+        for c in mock_session.send_response.call_args_list
+    )
+
+
+def test_execute_review_stream_batch_reaches_max_turns_accumulates_notice():
+    mock_session = MagicMock()
+    mock_session._check_running.return_value = True
+
+    tool_call = MagicMock()
+    tool_call.name = "list_directory"
+    tool_call.args = {"directory_path": "."}
+    chunk = make_mock_chunk(function_call=tool_call)
+
+    mock_chat = MagicMock()
+    mock_chat.send_message_stream.return_value = [chunk]
+
+    with patch("vimini.agent.review.list_directory", return_value="foo.txt\n"):
+        res = _execute_review_stream(
+            session=mock_session,
+            req_id="batch_limit",
+            conn="conn_bl",
+            chat_session=mock_chat,
+            initial_prompt="Review dir",
+            project_root="/repo",
+            save=True,
+            max_turns=1,
+        )
+
+    assert mock_session.limit_reached is True
+    assert "[Review stopped: Maximum tool iteration limit (1) reached.]" in res
+
+
+def test_execute_review_stream_countdown_notes():
+    mock_session = MagicMock()
+    mock_session._check_running.return_value = True
+
+    tool_call = MagicMock()
+    tool_call.name = "read_file"
+    tool_call.args = {"filepath": "test.py"}
+    chunk1 = make_mock_chunk(function_call=tool_call)
+    chunk2 = make_mock_chunk(text="Done")
+
+    mock_chat = MagicMock()
+    captured_inputs = []
+
+    def mock_send(inp):
+        captured_inputs.append(inp)
+        if len(captured_inputs) == 1:
+            return [chunk1]
+        return [chunk2]
+
+    mock_chat.send_message_stream.side_effect = mock_send
+
+    # Test turn 5 of 10 (turn >= 10 // 2): mid-way reminder
+    with patch("vimini.agent.review.read_file", return_value="content"):
+        _execute_review_stream(
+            session=mock_session,
+            req_id="cd_test",
+            conn="conn_cd",
+            chat_session=mock_chat,
+            initial_prompt="Review file",
+            project_root="/repo",
+            max_turns=2,  # turn 1 of 2: remaining = 1 <= 3 -> wrap up note
+        )
+
+    # Input to second call should be ToolResponse with wrap up note
+    tool_responses = captured_inputs[1]
+    assert isinstance(tool_responses, list)
+    assert len(tool_responses) == 1
+    resp_str = tool_responses[0].response["result"]
+    assert "Wrap up code inspections and prepare to conclude your review" in resp_str
+
+
+def test_review_session_interactive_reports_limit_reached():
+    session = ReviewSession("req_lr", MagicMock())
+    session.send_response = MagicMock()
+    session._check_running = MagicMock(return_value=True)
+
+    mock_client = MagicMock()
+    mock_chat = MagicMock()
+    mock_client.chats.create.return_value = mock_chat
+
+    def fake_stream(sess, *args, **kwargs):
+        sess.limit_reached = True
+        return ""
+
+    with (
+        patch("vimini.agent.review.get_client", return_value=mock_client),
+        patch("vimini.agent.review.temporary_git_worktree") as mock_wt,
+        patch("vimini.agent.review._execute_review_stream", side_effect=fake_stream),
+    ):
+        mock_wt.return_value.__enter__.return_value = "/repo"
+        session._handle_interactive_review("req_lr", {"prompt": "p"}, "c1")
+
+    assert session.send_response.call_count == 1
+    call_res = session.send_response.call_args[1]["result"]
+    assert call_res["status"] == "completed"
+    assert call_res["limit_reached"] is True
+    assert call_res["max_turns"] == DEFAULT_MAX_TURNS
 
 
 def test_review_session_max_turns_from_params_and_config():
