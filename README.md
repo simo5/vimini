@@ -100,9 +100,12 @@ customizations.
 
 5.  **Review Max Turns (`g:vimini_review_max_turns`)**:
     Set the maximum number of tool iterations for review agents. The default is `30`.
+    This limit can also be configured per-project via `review-max-turns` in `:ViminiConfig`
+    or globally via `review_max_turns` in `:ViminiGlobalConfig`:
     ```vim
     let g:vimini_review_max_turns = 30
     ```
+    Resolution precedence: Project config (`review-max-turns`) overrides Global config (`review_max_turns`), which overrides `g:vimini_review_max_turns`, falling back to the default of `30`.
 
 6.  **Default Git Remote (`g:vimini_default_remote`)**:
     Set a default git remote to fetch GitHub PRs or GitLab MRs from when using `:ViminiReview` without the `--remote` flag.
@@ -120,13 +123,14 @@ customizations.
     ```
 
 8.  **Project Configuration (`ViminiConfig`)**:
-    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`), and per-project `ViminiChat` interaction and notification overrides (`chat-interaction`: `Global Default`, `Pop-up`, or `inline`; `chat-notification`: `Global Default`, `Off`, `Terminal Bell`, or `aplay`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
+    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), the maximum number of tool iterations for review agents (`review-max-turns`, 1–200, default fallback to global setting), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`), and per-project `ViminiChat` interaction and notification overrides (`chat-interaction`: `Global Default`, `Pop-up`, or `inline`; `chat-notification`: `Global Default`, `Off`, `Terminal Bell`, or `aplay`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
     ```json
     {
       "version": "0.1",
       "configuration": {
         "build-command": "make -j$(nproc)",
         "test-command": "pytest",
+        "review-max-turns": 30,
         "test-timeout": 60,
         "commit-permission": "User-Only",
         "compilation-needed": false,
@@ -150,6 +154,7 @@ customizations.
     ```json
     {
       "default_backend": "Gemini",
+      "review_max_turns": 30,
       "chat_interaction": "Pop-up",
       "chat_notification": "Off",
       "manage_terminal_title": false,
@@ -189,9 +194,9 @@ Opens an interactive configuration editor in a new split window to configure glo
 
 **How to use the global configuration manager:**
 *   Move the cursor to any configuration option or backend line.
-*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `chat_interaction`, `chat_notification`, or `manage_terminal_title`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
+*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `review_max_turns`, enter a positive integer between 1 and 200. On `chat_interaction`, `chat_notification`, or `manage_terminal_title`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
 *   **`a`**: Adds a new backend and prompts for API type, default model, API key file, and base URL for OpenAI-compatible or Anthropic backends.
-*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `chat_interaction`, `chat_notification`, `manage_terminal_title`, or a UI preference back to default. The last backend cannot be deleted.
+*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `review_max_turns`, `chat_interaction`, `chat_notification`, `manage_terminal_title`, or a UI preference back to default. The last backend cannot be deleted.
 *   **`r`**: Resets all global configuration options to their last saved state.
 *   **`q`**: Closes the configuration window. If modifications were made, a confirmation prompt asks whether to save changes permanently to `~/.var/vimini/config.json`.
 
@@ -387,6 +392,8 @@ You can add an optional `{prompt}` to guide the AI's review. The review will be 
 > review starts.
 
 > **Note on Worktrees:** When reviewing PRs or MRs, Vimini creates an isolated temporary git worktree so the review agent can inspect post-change files without altering your working copy or interfering with unstaged changes. Worktrees are only created if the `worktree` option is set in `:ViminiConfig` (e.g., `~/.var/vimini/worktree`). If not set (default), worktrees are not allowed and Vimini falls back to your local repository directory.
+
+> **Note on Tool Iterations:** Review agents can use tools (`read_file`, `list_directory`, `git_grep`, `git_diff`, `list_git_commits`, `get_git_commit`) to inspect code and repository history. To prevent unbounded loops, tool iterations are capped by `review-max-turns` in `:ViminiConfig`, `review_max_turns` in `:ViminiGlobalConfig`, or `g:vimini_review_max_turns` (default `30`, range 1–200).
 
 **Examples:**
 
