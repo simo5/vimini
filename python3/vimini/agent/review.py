@@ -328,9 +328,19 @@ def _execute_review_stream(
 
         turn += 1
         if max_turns is not None and turn > max_turns:
+            session.limit_reached = True
             logger.warning(
                 f"Review reached maximum tool iteration limit ({max_turns})."
             )
+            stop_msg = f"\n\n[Review stopped: Maximum tool iteration limit ({max_turns}) reached.]\n"
+            if save:
+                accumulator.append(stop_msg)
+            else:
+                session.send_response(
+                    req_id,
+                    conn,
+                    result={"status": "chunk", "text": stop_msg},
+                )
             break
 
         responses = []
@@ -444,8 +454,19 @@ def _execute_review_stream(
                         },
                     )
 
-            if max_turns is not None and turn == max_turns:
-                note = f"\n\n[Note: Maximum tool iteration limit reached ({max_turns}). Please conclude your review now without requesting further tool calls.]"
+            if max_turns is not None:
+                remaining = max_turns - turn
+                if turn == max_turns:
+                    note = f"\n\n[Note: Maximum tool iteration limit reached ({max_turns}). Please conclude your review now without requesting further tool calls.]"
+                elif remaining <= 3:
+                    note = (
+                        f"\n\n[Note: Tool iteration {turn}/{max_turns} ({remaining} remaining). "
+                        "Wrap up code inspections and prepare to conclude your review.]"
+                    )
+                elif turn >= max_turns // 2:
+                    note = f"\n\n[Note: Tool iteration {turn}/{max_turns} ({remaining} remaining).]"
+                else:
+                    note = ""
                 result_text = raw_result + note
             else:
                 result_text = raw_result
@@ -469,6 +490,7 @@ class ReviewSession(CommSession):
             req_id, result_queue, agent_config=agent_config, request=request
         )
         self.method = "review"
+        self.limit_reached = False
 
     def _check_running(self, current_req_id, conn):
         unhandled_items = []
@@ -545,6 +567,7 @@ class ReviewSession(CommSession):
         try:
             client = get_client(config=agent_config)
             total_commits = len(commit_list)
+            any_limit_reached = False
 
             with temporary_git_worktree(repo_path, worktree_ref) as active_root:
                 for index, commit_sha in enumerate(commit_list):
@@ -618,6 +641,7 @@ class ReviewSession(CommSession):
                         else:
                             chat = client.chats.create(model=model, config=None)
 
+                        self.limit_reached = False
                         content = _execute_review_stream(
                             self,
                             req_id,
@@ -633,6 +657,18 @@ class ReviewSession(CommSession):
 
                         if not self.running:
                             break
+
+                        if self.limit_reached:
+                            any_limit_reached = True
+                            self.send_response(
+                                req_id,
+                                conn,
+                                result={
+                                    "status": "progress",
+                                    "message": f"Commit {commit_sha[:7]}: Reached maximum tool iteration limit ({max_turns})",
+                                    "error": True,
+                                },
+                            )
 
                         subject_cmd = [
                             "git",
@@ -695,6 +731,17 @@ class ReviewSession(CommSession):
             if not self.running:
                 return
 
+            if any_limit_reached:
+                self.send_response(
+                    req_id,
+                    conn,
+                    result={
+                        "status": "batch_completed",
+                        "message": f"All reviews completed with warnings (reached maximum limit of {max_turns} turns).",
+                        "limit_reached": True,
+                    },
+                )
+                return
             self.send_response(
                 req_id,
                 conn,
@@ -764,6 +811,7 @@ class ReviewSession(CommSession):
             else:
                 chat = client.chats.create(model=model, config=None)
 
+            self.limit_reached = False
             with temporary_git_worktree(project_root, worktree_ref) as active_root:
                 _execute_review_stream(
                     self,
@@ -780,7 +828,18 @@ class ReviewSession(CommSession):
             if not self.running:
                 return
 
-            self.send_response(req_id, conn, result={"status": "completed"})
+            if self.limit_reached:
+                self.send_response(
+                    req_id,
+                    conn,
+                    result={
+                        "status": "completed",
+                        "limit_reached": True,
+                        "max_turns": max_turns,
+                    },
+                )
+            else:
+                self.send_response(req_id, conn, result={"status": "completed"})
         except Exception as e:
             logger.error(
                 f"Error in ReviewSession for req_id {req_id}: {e}", exc_info=True

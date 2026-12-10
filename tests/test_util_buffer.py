@@ -182,6 +182,34 @@ def test_review_channel_handler_thought_and_chunk():
             assert handler.get_handler("10") is None
 
 
+def test_review_channel_handler_limit_reached():
+    import vim
+
+    buf = MockBuffer([], number=12, name="[12] Vimini Review [->G?]")
+    buf.vars["vimini_job_id"] = "12"
+
+    h = review.ReviewChannelHandler("12", buffer=buf)
+    handler.register_handler("12", h)
+
+    with patch("vimini.util.display_message") as mock_display:
+        main.handle_channel_message(
+            {
+                "id": "12",
+                "result": {
+                    "status": "completed",
+                    "limit_reached": True,
+                    "max_turns": 30,
+                },
+            }
+        )
+        mock_display.assert_called_once_with(
+            "Review stopped: reached maximum tool iteration limit (30 turns).",
+            error=True,
+            history=True,
+        )
+        assert handler.get_handler("12") is None
+
+
 def test_review_channel_handler_error():
     import vim
 

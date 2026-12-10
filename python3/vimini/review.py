@@ -84,6 +84,7 @@ class ReviewChannelHandler(StreamBufferHandler):
 
         if status == "batch_completed":
             msg = result.get("message", "All reviews completed and saved.")
+            is_err = result.get("limit_reached", False)
             util.display_message(msg, history=True)
             self.finished = True
             return
@@ -119,7 +120,16 @@ class ReviewChannelHandler(StreamBufferHandler):
             except Exception:
                 pass
             if status == "completed":
-                util.display_message("Review completed.")
+                if result.get("limit_reached"):
+                    mt = result.get("max_turns")
+                    limit_str = f" ({mt} turns)" if mt else ""
+                    util.display_message(
+                        f"Review stopped: reached maximum tool iteration limit{limit_str}.",
+                        error=True,
+                        history=True,
+                    )
+                else:
+                    util.display_message("Review completed.")
             else:
                 util.display_message("Review terminated.", history=True)
 
