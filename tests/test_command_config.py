@@ -606,6 +606,20 @@ def test_chat_notification_config_schema_and_defaults():
     assert default_data["configuration"]["chat-notification"] == "Global Default"
 
 
+def test_review_max_turns_config_schema_and_defaults():
+    from vimini.common.util import PROJECT_CONFIG_SCHEMA, create_default_project_data
+
+    assert "review-max-turns" in PROJECT_CONFIG_SCHEMA
+    schema = PROJECT_CONFIG_SCHEMA["review-max-turns"]
+    assert schema["type"] == "integer"
+    assert schema["default"] is None
+    assert schema["min"] == 1
+    assert schema["max"] == 200
+
+    default_data = create_default_project_data()
+    assert default_data["configuration"]["review-max-turns"] is None
+
+
 def test_project_data_cache_avoids_repeated_reads_and_invalidates_on_save(tmp_path):
     from vimini.common import util as common_util
 

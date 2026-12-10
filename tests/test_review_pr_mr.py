@@ -348,6 +348,17 @@ def test_review_max_turns_from_vim_variable(tmp_path):
 
 
 def test_resolve_review_max_turns_precedence():
+    # 0. Project config overrides global config and Vim variable
+    with (
+        patch("vimini.review.get_project_config", return_value=75),
+        patch(
+            "vimini.common.config.get_global_config",
+            return_value={"review_max_turns": 50},
+        ),
+        patch("vim.eval", return_value="30"),
+    ):
+        assert resolve_review_max_turns(project_root="/repo") == 75
+
     # 1. Global config overrides Vim variable
     with (
         patch(
