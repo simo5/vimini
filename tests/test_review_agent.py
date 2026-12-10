@@ -336,6 +336,16 @@ def test_review_session_max_turns_from_params_and_config():
         session._handle_interactive_review("req_mt", {"prompt": "p"}, "c1")
         assert mock_exec.call_args[1]["max_turns"] == 45
 
+        # Test reading review_max_turns from agent_config (55)
+        session_review_cfg = ReviewSession(
+            "req_rcfg",
+            MagicMock(),
+            agent_config={"review_max_turns": 55},
+        )
+        session_review_cfg.send_response = MagicMock()
+        session_review_cfg._handle_interactive_review("req_rcfg", {"prompt": "p"}, "c1")
+        assert mock_exec.call_args[1]["max_turns"] == 55
+
         # Test override via params (60)
         session._handle_interactive_review(
             "req_mt", {"prompt": "p", "max_turns": 60}, "c1"

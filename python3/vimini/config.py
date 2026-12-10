@@ -19,10 +19,15 @@ from vimini.common.config import (
     DEFAULT_CHAT_NOTIFICATION,
     DEFAULT_MANAGE_TERMINAL_TITLE,
     MIN_ANTHROPIC_THINKING_BUDGET_TOKENS,
+    DEFAULT_REVIEW_MAX_TURNS,
+    MIN_REVIEW_MAX_TURNS,
+    MAX_REVIEW_MAX_TURNS,
     get_default_backend,
     get_global_chat_interaction,
     get_global_chat_notification,
     get_global_config,
+    get_global_review_max_turns,
+    normalize_review_max_turns,
     get_global_manage_terminal_title,
     get_global_config_path,
     parse_positive_int,
@@ -163,6 +168,22 @@ def _draw_global_config_listing(config_data, config_path=None):
         ("global", "default_backend"),
     )
     _add_mapped_line(lines, line_map, "    # Default model backend used at startup")
+    raw_review_max_turns = config_data.get("review_max_turns")
+    if raw_review_max_turns is not None:
+        review_max_turns_disp = str(raw_review_max_turns)
+    else:
+        review_max_turns_disp = f"{DEFAULT_REVIEW_MAX_TURNS} (default)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  review_max_turns = {review_max_turns_disp}",
+        ("global", "review_max_turns"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Maximum tool iteration limit for review agents (1-200)",
+    )
     raw_chat_interaction = config_data.get("chat_interaction")
     if raw_chat_interaction:
         chat_interaction_disp = str(raw_chat_interaction)
@@ -445,6 +466,28 @@ def edit_global_config_option():
                 )
             return
 
+        if kind == "global" and target[1] == "review_max_turns":
+            current = get_global_review_max_turns(_VIMINI_PENDING_GLOBAL_CONFIG)
+            prompt = f"Review max turns ({MIN_REVIEW_MAX_TURNS}-{MAX_REVIEW_MAX_TURNS}, default {DEFAULT_REVIEW_MAX_TURNS}): "
+            new_val_str = _to_str(
+                vim.eval(f"input({_vim_string(prompt)}, {_vim_string(current)})")
+            ).strip()
+            if not new_val_str:
+                _VIMINI_PENDING_GLOBAL_CONFIG.pop("review_max_turns", None)
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(
+                    f"Reset 'review_max_turns' to default ({DEFAULT_REVIEW_MAX_TURNS})."
+                )
+                return
+            try:
+                parsed = normalize_review_max_turns(new_val_str)
+                _VIMINI_PENDING_GLOBAL_CONFIG["review_max_turns"] = parsed
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(f"Set 'review_max_turns' to {parsed}.")
+            except ValueError as e:
+                util.display_message(str(e), error=True)
+            return
+
         if kind == "global" and target[1] == "chat_interaction":
             current = get_global_chat_interaction(_VIMINI_PENDING_GLOBAL_CONFIG)
             idx = -1
@@ -683,6 +726,12 @@ def delete_or_clear_global_config_option():
             _VIMINI_PENDING_GLOBAL_CONFIG.pop("active_backend", None)
             _refresh_global_config_buffer(win, line_num, col)
             util.display_message("Deleted 'active_backend' from configuration.")
+        elif kind == "global" and target[1] == "review_max_turns":
+            _VIMINI_PENDING_GLOBAL_CONFIG.pop("review_max_turns", None)
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(
+                f"Reset 'review_max_turns' to default ({DEFAULT_REVIEW_MAX_TURNS})."
+            )
         elif kind == "global" and target[1] == "chat_interaction":
             _VIMINI_PENDING_GLOBAL_CONFIG["chat_interaction"] = DEFAULT_CHAT_INTERACTION
             _refresh_global_config_buffer(win, line_num, col)

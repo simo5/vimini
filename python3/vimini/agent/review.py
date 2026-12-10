@@ -521,7 +521,10 @@ class ReviewSession(CommSession):
         max_turns = params.get("max_turns")
         if max_turns is None:
             max_turns = agent_config.get(
-                "max_turns", agent_config.get("max_review_turns")
+                "max_turns",
+                agent_config.get(
+                    "review_max_turns", agent_config.get("max_review_turns")
+                ),
             )
         if max_turns is None:
             max_turns = DEFAULT_MAX_TURNS
@@ -722,7 +725,10 @@ class ReviewSession(CommSession):
         max_turns = params.get("max_turns")
         if max_turns is None:
             max_turns = agent_config.get(
-                "max_turns", agent_config.get("max_review_turns")
+                "max_turns",
+                agent_config.get(
+                    "review_max_turns", agent_config.get("max_review_turns")
+                ),
             )
         if max_turns is None:
             max_turns = DEFAULT_MAX_TURNS

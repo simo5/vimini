@@ -16,10 +16,15 @@ from vimini.common.config import (
     DEFAULT_CHAT_NOTIFICATION,
     DEFAULT_MANAGE_TERMINAL_TITLE,
     DEFAULT_UI_CONFIG,
+    DEFAULT_REVIEW_MAX_TURNS,
+    MIN_REVIEW_MAX_TURNS,
+    MAX_REVIEW_MAX_TURNS,
     create_default_global_config,
     get_global_chat_interaction,
     get_global_chat_notification,
     get_global_manage_terminal_title,
+    get_global_review_max_turns,
+    normalize_review_max_turns,
     normalize_global_config_base_urls,
     strip_api_version,
     validate_global_config,
@@ -694,3 +699,37 @@ def test_manage_terminal_title_validation_and_getter():
 
     with pytest.raises(ValueError, match="must be a boolean"):
         validate_global_config(dict(base, manage_terminal_title=123))
+
+
+def test_review_max_turns_validation_and_getter():
+    base = {
+        "default_backend": "Gemini",
+        "backends": {"Gemini": {"api": "genai", "api_key_file": "~/.token"}},
+    }
+
+    assert get_global_review_max_turns(base) == 30
+
+    cfg_custom = dict(base, review_max_turns=50)
+    validate_global_config(cfg_custom)
+    assert cfg_custom["review_max_turns"] == 50
+    assert get_global_review_max_turns(cfg_custom) == 50
+
+    cfg_str = dict(base, review_max_turns="75")
+    validate_global_config(cfg_str)
+    assert cfg_str["review_max_turns"] == 75
+    assert get_global_review_max_turns(cfg_str) == 75
+
+    assert normalize_review_max_turns(None) is None
+    assert normalize_review_max_turns(1) == 1
+    assert normalize_review_max_turns(200) == 200
+
+    with pytest.raises(ValueError, match="must be between 1 and 200"):
+        validate_global_config(dict(base, review_max_turns=0))
+
+    with pytest.raises(ValueError, match="must be between 1 and 200"):
+        validate_global_config(dict(base, review_max_turns=201))
+
+    with pytest.raises(
+        ValueError, match="Global configuration 'review_max_turns' must be an integer"
+    ):
+        validate_global_config(dict(base, review_max_turns=True))

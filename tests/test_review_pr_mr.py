@@ -15,6 +15,7 @@ from vimini.review import (
     resolve_pr_base,
     get_remote_default_branch,
     _short_ref,
+    resolve_review_max_turns,
 )
 from vimini.common.util import temporary_git_worktree, resolve_worktree_dir
 
@@ -344,6 +345,51 @@ def test_review_max_turns_from_vim_variable(tmp_path):
         mock_send.assert_called_once()
         req_params = mock_send.call_args[0][0]["params"]
         assert req_params["max_turns"] == 40
+
+
+def test_resolve_review_max_turns_precedence():
+    # 1. Global config overrides Vim variable
+    with (
+        patch(
+            "vimini.common.config.get_global_config",
+            return_value={"review_max_turns": 50},
+        ),
+        patch("vim.eval", return_value="30"),
+    ):
+        assert resolve_review_max_turns() == 50
+
+    # 2. Vim variable is used if global config has no review_max_turns
+    with (
+        patch("vimini.common.config.get_global_config", return_value={}),
+        patch(
+            "vim.eval",
+            side_effect=lambda expr: "42" if "vimini_review_max_turns" in expr else "",
+        ),
+    ):
+        assert resolve_review_max_turns() == 42
+
+    # 3. Fallback to default (30) if neither is set
+    with (
+        patch("vimini.common.config.get_global_config", return_value={}),
+        patch(
+            "vim.eval",
+            side_effect=lambda expr: "" if "vimini_review_max_turns" in expr else "",
+        ),
+    ):
+        assert resolve_review_max_turns() == 30
+
+    # 4. Fallback to default if invalid values provided
+    with (
+        patch(
+            "vimini.common.config.get_global_config",
+            return_value={"review_max_turns": "invalid"},
+        ),
+        patch(
+            "vim.eval",
+            side_effect=lambda expr: "bad" if "vimini_review_max_turns" in expr else "",
+        ),
+    ):
+        assert resolve_review_max_turns() == 30
 
 
 def test_temporary_git_worktree_none_or_empty_ref():
