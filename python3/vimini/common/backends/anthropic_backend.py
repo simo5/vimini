@@ -3,7 +3,7 @@ import logging
 import urllib.parse
 import urllib.request
 import urllib.error
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from vimini.common.backends.base import (
     BaseChatSession,
@@ -28,6 +28,159 @@ from vimini.common.config import (
 logger = logging.getLogger("vimini_agent")
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+ANTHROPIC_MESSAGE_THREADS_BETA = "message-threads-2026-08-12"
+
+_THREAD_REPLAY_ERROR_CODES = (
+    "thread_not_found",
+    "thread_already_continued",
+    "thread_continue_in_flight",
+    "thread_fingerprint_mismatch",
+)
+_THREAD_ORG_UNSUPPORTED_FLAGS = ("hipaa", "inference_hooks")
+
+
+def _extract_anthropic_error_info(
+    err: Exception,
+) -> Tuple[Optional[int], Optional[str], List[str], str]:
+    """
+    Parses HTTP status code, Anthropic structured error_code, unsupported
+    feature list, and lowercased body text from an Anthropic RuntimeError.
+    """
+    err_str = str(err)
+    status_code: Optional[int] = None
+    body = err_str
+    prefix = "Anthropic HTTP error "
+    if prefix in err_str:
+        after = err_str.split(prefix, 1)[1]
+        code_part, _, rest = after.partition(":")
+        code_part = code_part.strip()
+        if code_part.isdigit():
+            status_code = int(code_part)
+        body = rest.strip()
+
+    error_code: Optional[str] = None
+    unsupported: List[str] = []
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                details = err_obj.get("details")
+                if isinstance(details, dict):
+                    raw_code = details.get("error_code")
+                    if isinstance(raw_code, str) and raw_code:
+                        error_code = raw_code
+                    raw_unsup = details.get("unsupported")
+                    if isinstance(raw_unsup, list):
+                        unsupported = [str(x) for x in raw_unsup if x]
+    except Exception:
+        pass
+
+    return status_code, error_code, unsupported, body.lower()
+
+
+def _is_thread_not_found_error(err: Exception) -> bool:
+    status_code, error_code, _, body_lower = _extract_anthropic_error_info(err)
+    if error_code == "thread_not_found":
+        return True
+    return status_code == 404 and "thread_not_found" in body_lower
+
+
+def _is_thread_replay_error(err: Exception) -> bool:
+    """
+    Returns True when a Message Threads continue request failed because the
+    server could not continue the thread and the client should replay the full
+    conversation in a fresh create request.
+    """
+    status_code, error_code, _, body_lower = _extract_anthropic_error_info(err)
+    if error_code in _THREAD_REPLAY_ERROR_CODES:
+        return True
+    if status_code == 404 and "thread_not_found" in body_lower:
+        return True
+    if status_code == 400 and any(
+        code in body_lower for code in _THREAD_REPLAY_ERROR_CODES
+    ):
+        return True
+    return False
+
+
+def _is_thread_unsupported_error(err: Exception) -> bool:
+    """
+    Returns True when the server explicitly rejects Message Threads with
+    thread_unsupported_request.
+    """
+    status_code, error_code, _, body_lower = _extract_anthropic_error_info(err)
+    if error_code == "thread_unsupported_request":
+        return True
+    return status_code in (400, 422, 405, 501) and (
+        "thread_unsupported_request" in body_lower
+    )
+
+
+def _is_thread_create_fallback_error(err: Exception) -> bool:
+    """
+    Returns True when a turn-1 (or replay) threaded create request failed with
+    an HTTP status that may indicate the endpoint, proxy, or organization does
+    not support Message Threads.
+    """
+    status_code, error_code, _, body_lower = _extract_anthropic_error_info(err)
+    if error_code == "thread_unsupported_request":
+        return True
+    if status_code in (400, 422, 405, 501):
+        return True
+    if status_code == 404 and any(
+        tok in body_lower for tok in ("thread", "message-threads", "anthropic-beta")
+    ):
+        return True
+    return False
+
+
+def _is_thread_org_or_endpoint_unsupported_error(err: Exception) -> bool:
+    """
+    Returns True when an unsupported-thread error reflects an organization-wide
+    or endpoint-wide incompatibility (so threading should be disabled for the
+    backend instance) rather than a single-request feature conflict.
+    """
+    status_code, error_code, unsupported, _ = _extract_anthropic_error_info(err)
+    if error_code == "thread_unsupported_request":
+        if not unsupported:
+            return True
+        return any(flag in _THREAD_ORG_UNSUPPORTED_FLAGS for flag in unsupported)
+    return status_code in (400, 404, 422, 405, 501)
+
+
+def _merge_request_headers(
+    req_headers: Dict[str, str], extra_headers: Optional[Dict[str, str]]
+) -> None:
+    """
+    Merges extra_headers into req_headers in place, combining comma-separated
+    anthropic-beta values case-insensitively without duplicates.
+    """
+    if not extra_headers:
+        return
+    for key, value in extra_headers.items():
+        if key.lower() == "anthropic-beta":
+            existing_key = next(
+                (k for k in req_headers if k.lower() == "anthropic-beta"),
+                None,
+            )
+            existing_vals = (
+                [
+                    v.strip()
+                    for v in str(req_headers[existing_key]).split(",")
+                    if v.strip()
+                ]
+                if existing_key is not None
+                else []
+            )
+            new_vals = [v.strip() for v in str(value).split(",") if v.strip()]
+            merged = list(existing_vals)
+            for v in new_vals:
+                if v not in merged:
+                    merged.append(v)
+            req_headers[existing_key or key] = ",".join(merged)
+        else:
+            req_headers[key] = value
 
 
 def _parse_anthropic_usage(usage_dict: Any) -> Optional[TokenUsage]:
@@ -202,12 +355,24 @@ class AnthropicChatSession(BaseChatSession):
         self.system_instruction = system_instruction
         self.tools = tools or []
         self.messages: List[Dict[str, Any]] = []
+        self._use_message_threads: bool = bool(
+            backend.use_stateful_api and backend._supports_message_threads
+        )
+        self._last_message_id: Optional[str] = None
+        self._threaded_message_count: int = 0
+        self._replayed_on_previous_turn: bool = False
+        self._session_mode: str = (
+            "stateful (threads)" if self._use_message_threads else "stateless"
+        )
 
     def has_history(self) -> bool:
         return False
 
     def get_history(self) -> List[Any]:
         return []
+
+    def get_session_mode(self) -> str:
+        return self._session_mode
 
     def get_history_stats(self) -> Dict[str, Any]:
         role_counts: Dict[str, int] = {}
@@ -221,6 +386,15 @@ class AnthropicChatSession(BaseChatSession):
             "approx_chars": approx_chars,
             "role_counts": role_counts,
         }
+
+    def _disable_session_threading(self, disable_backend: bool = False) -> None:
+        if disable_backend:
+            self.backend._supports_message_threads = False
+        self._use_message_threads = False
+        self._last_message_id = None
+        self._threaded_message_count = 0
+        self._replayed_on_previous_turn = False
+        self._session_mode = "stateless"
 
     def _get_pending_tool_use_ids(self) -> List[str]:
         """
@@ -401,9 +575,7 @@ class AnthropicChatSession(BaseChatSession):
         self._synthesize_pending_tool_results()
         self.messages.append({"role": role, "content": content})
 
-    def send_message_stream(
-        self, prompt_or_tool_responses: Any
-    ) -> Iterator[StreamChunk]:
+    def _append_input(self, prompt_or_tool_responses: Any) -> None:
         if isinstance(prompt_or_tool_responses, str):
             self._append_user_content(prompt_or_tool_responses)
         elif isinstance(prompt_or_tool_responses, ToolResponse):
@@ -499,28 +671,70 @@ class AnthropicChatSession(BaseChatSession):
         # before sending the request.
         self._synthesize_pending_tool_results()
 
+    def _build_messages_payload(
+        self,
+        messages: List[Dict[str, Any]],
+        thread_mode: Optional[str],
+    ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.backend.max_tokens,
-            "messages": list(self.messages),
+            "messages": messages,
             "stream": True,
         }
-        if self.system_instruction:
-            payload["system"] = self.system_instruction
-        if self.tools:
-            payload["tools"] = self.tools
+        # Message Threads treat system and tools as create-only fields;
+        # sending either on a continue request returns a 400 error.
+        if thread_mode != "continue":
+            if self.system_instruction:
+                payload["system"] = self.system_instruction
+            if self.tools:
+                payload["tools"] = self.tools
         if self.backend.thinking_budget_tokens:
             payload["thinking"] = {
                 "type": "enabled",
                 "budget_tokens": self.backend.thinking_budget_tokens,
             }
+        if thread_mode == "create":
+            payload["thread"] = {"type": "create"}
+        elif thread_mode == "continue":
+            payload["thread"] = {
+                "type": "continue",
+                "previous_message_id": self._last_message_id,
+            }
+        return payload
 
-        resp = self.backend._make_request("/messages", data=payload, stream=True)
+    def _open_messages_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        thread_mode: Optional[str],
+    ):
+        payload = self._build_messages_payload(messages, thread_mode=thread_mode)
+        logger.info(
+            f"AnthropicChatSession: POST /messages (model={self.model}, "
+            f"thread={thread_mode or 'stateless'}, messages={len(messages)})"
+        )
+        if thread_mode is not None:
+            return self.backend._make_request(
+                "/messages",
+                data=payload,
+                stream=True,
+                extra_headers={"anthropic-beta": ANTHROPIC_MESSAGE_THREADS_BETA},
+            )
+        return self.backend._make_request("/messages", data=payload, stream=True)
 
+    def _consume_messages_stream(
+        self,
+        resp,
+        thread_mode: Optional[str],
+    ) -> Iterator[StreamChunk]:
         accumulated_text = ""
         accumulated_thought = ""
         content_blocks: Dict[int, Dict[str, Any]] = {}
         raw_usage: Dict[str, int] = {}
+        candidate_message_id: Optional[str] = None
+        stop_reason: Optional[str] = None
+        used_fallback_model = False
+        saw_message_stop = False
 
         for event_data in self.backend._read_sse_stream(resp):
             event_type = event_data.get("type")
@@ -528,10 +742,25 @@ class AnthropicChatSession(BaseChatSession):
             if event_type == "message_start":
                 msg_obj = event_data.get("message")
                 if isinstance(msg_obj, dict):
+                    if msg_obj.get("id"):
+                        candidate_message_id = str(msg_obj["id"])
                     _merge_anthropic_usage_fields(raw_usage, msg_obj.get("usage"))
 
             elif event_type == "message_delta":
-                _merge_anthropic_usage_fields(raw_usage, event_data.get("usage"))
+                delta_obj = event_data.get("delta")
+                if isinstance(delta_obj, dict) and delta_obj.get("stop_reason"):
+                    stop_reason = str(delta_obj["stop_reason"])
+                usage_obj = event_data.get("usage")
+                if isinstance(usage_obj, dict):
+                    iterations = usage_obj.get("iterations")
+                    if isinstance(iterations, list):
+                        for item in iterations:
+                            if (
+                                isinstance(item, dict)
+                                and item.get("type") == "fallback_message"
+                            ):
+                                used_fallback_model = True
+                _merge_anthropic_usage_fields(raw_usage, usage_obj)
 
             elif event_type == "content_block_start":
                 idx = event_data.get("index", 0)
@@ -583,6 +812,9 @@ class AnthropicChatSession(BaseChatSession):
             elif event_type == "content_block_stop":
                 pass
 
+            elif event_type == "message_stop":
+                saw_message_stop = True
+
         final_usage = _parse_anthropic_usage(raw_usage) if raw_usage else None
 
         # Assemble completed tool calls
@@ -611,7 +843,7 @@ class AnthropicChatSession(BaseChatSession):
         elif final_usage is not None:
             yield StreamChunk(usage=final_usage)
 
-        # Record assistant response in conversation history
+        # Record assistant response in local conversation history
         asst_content = []
         for idx in sorted(content_blocks.keys()):
             block = content_blocks[idx]
@@ -654,10 +886,149 @@ class AnthropicChatSession(BaseChatSession):
                     }
                 )
 
+        appended_assistant = False
         if asst_content:
             self.messages.append({"role": "assistant", "content": asst_content})
+            appended_assistant = True
         elif accumulated_text:
             self.messages.append({"role": "assistant", "content": accumulated_text})
+            appended_assistant = True
+
+        # Advance server thread cursor only when the stream completed cleanly
+        # with message_stop and produced a chainable assistant response.
+        if thread_mode is not None:
+            if (
+                saw_message_stop
+                and candidate_message_id
+                and appended_assistant
+                and stop_reason != "refusal"
+                and not used_fallback_model
+            ):
+                self._last_message_id = candidate_message_id
+                self._threaded_message_count = len(self.messages)
+                self._session_mode = "stateful (threads)"
+                if thread_mode == "continue":
+                    self._replayed_on_previous_turn = False
+            else:
+                self._last_message_id = None
+                self._threaded_message_count = 0
+
+    def send_message_stream(
+        self, prompt_or_tool_responses: Any
+    ) -> Iterator[StreamChunk]:
+        pre_len = len(self.messages)
+        prev_last_role = self.messages[-1].get("role") if self.messages else None
+
+        self._append_input(prompt_or_tool_responses)
+
+        if (
+            self._use_message_threads
+            and self._last_message_id is None
+            and not self.backend._supports_message_threads
+        ):
+            self._disable_session_threading(disable_backend=False)
+
+        if not self._use_message_threads:
+            resp = self._open_messages_stream(list(self.messages), thread_mode=None)
+            yield from self._consume_messages_stream(resp, thread_mode=None)
+            return
+
+        can_continue = (
+            self._last_message_id is not None
+            and pre_len == self._threaded_message_count
+            and prev_last_role == "assistant"
+            and len(self.messages) > pre_len
+        )
+
+        if can_continue:
+            delta_messages = list(self.messages[pre_len:])
+            try:
+                resp = self._open_messages_stream(
+                    delta_messages, thread_mode="continue"
+                )
+            except RuntimeError as e:
+                if _is_thread_replay_error(e):
+                    if (
+                        _is_thread_not_found_error(e)
+                        and self._replayed_on_previous_turn
+                    ):
+                        logger.warning(
+                            "Anthropic Message Threads returned thread_not_found "
+                            "immediately after replay; continuing session statelessly."
+                        )
+                        resp = self._open_messages_stream(
+                            list(self.messages), thread_mode=None
+                        )
+                        self._disable_session_threading(disable_backend=False)
+                        yield from self._consume_messages_stream(resp, thread_mode=None)
+                        return
+
+                    logger.info(
+                        "Anthropic Message Thread could not be continued; "
+                        "replaying shadow history in a new thread."
+                    )
+                    self._last_message_id = None
+                    self._threaded_message_count = 0
+                    try:
+                        resp = self._open_messages_stream(
+                            list(self.messages), thread_mode="create"
+                        )
+                    except RuntimeError as create_err:
+                        if _is_thread_create_fallback_error(create_err):
+                            resp = self._open_messages_stream(
+                                list(self.messages), thread_mode=None
+                            )
+                            self._disable_session_threading(
+                                disable_backend=_is_thread_org_or_endpoint_unsupported_error(
+                                    create_err
+                                )
+                            )
+                            yield from self._consume_messages_stream(
+                                resp, thread_mode=None
+                            )
+                            return
+                        raise
+                    self._replayed_on_previous_turn = True
+                    yield from self._consume_messages_stream(resp, thread_mode="create")
+                    return
+
+                if _is_thread_unsupported_error(e):
+                    logger.info(
+                        "Anthropic Message Threads unsupported for request; "
+                        "falling back to stateless /messages."
+                    )
+                    resp = self._open_messages_stream(
+                        list(self.messages), thread_mode=None
+                    )
+                    self._disable_session_threading(
+                        disable_backend=_is_thread_org_or_endpoint_unsupported_error(e)
+                    )
+                    yield from self._consume_messages_stream(resp, thread_mode=None)
+                    return
+
+                raise
+
+            yield from self._consume_messages_stream(resp, thread_mode="continue")
+            return
+
+        # Turn 1 (or fresh thread after refusal / non-chainable prior turn)
+        try:
+            resp = self._open_messages_stream(list(self.messages), thread_mode="create")
+        except RuntimeError as e:
+            if _is_thread_create_fallback_error(e):
+                logger.info(
+                    "Anthropic endpoint rejected Message Threads create; "
+                    "retrying stateless /messages."
+                )
+                resp = self._open_messages_stream(list(self.messages), thread_mode=None)
+                self._disable_session_threading(
+                    disable_backend=_is_thread_org_or_endpoint_unsupported_error(e)
+                )
+                yield from self._consume_messages_stream(resp, thread_mode=None)
+                return
+            raise
+
+        yield from self._consume_messages_stream(resp, thread_mode="create")
 
 
 class AnthropicBackend(BaseClient):
@@ -677,6 +1048,7 @@ class AnthropicBackend(BaseClient):
         self.use_stateful_api: bool = resolve_use_stateful_api(
             explicit=use_stateful_api, backend_config=self.config
         )
+        self._supports_message_threads: bool = self.use_stateful_api
 
         self.api_version = (
             str(self.config.get("api_version") or DEFAULT_API_VERSION)
@@ -723,7 +1095,11 @@ class AnthropicBackend(BaseClient):
         return f"{self.base_url}/{self.api_version}"
 
     def _make_request(
-        self, endpoint: str, data: Optional[Dict[str, Any]] = None, stream: bool = False
+        self,
+        endpoint: str,
+        data: Optional[Dict[str, Any]] = None,
+        stream: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ):
         url = f"{self.api_base_url}{endpoint}"
         req_headers = {
@@ -734,6 +1110,7 @@ class AnthropicBackend(BaseClient):
         if self.api_key:
             req_headers["x-api-key"] = self.api_key
         req_headers.update(self.headers)
+        _merge_request_headers(req_headers, extra_headers)
 
         body_bytes = json.dumps(data).encode("utf-8") if data is not None else None
         req = urllib.request.Request(

@@ -192,6 +192,13 @@ def test_get_backend_propagates_use_stateful_api_and_overrides():
     assert default_ant.use_stateful_api is True
     assert (
         default_ant.create_chat(model="claude-3-7-sonnet").get_session_mode()
+        == "stateful (threads)"
+    )
+
+    disabled_ant = AnthropicBackend(config={"use_stateful_api": False})
+    assert disabled_ant.use_stateful_api is False
+    assert (
+        disabled_ant.create_chat(model="claude-3-7-sonnet").get_session_mode()
         == "stateless"
     )
 

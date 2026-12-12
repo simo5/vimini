@@ -11,8 +11,9 @@ sys.path.insert(
 )
 
 from google.genai import types
-from vimini.common.backends.base import ToolCall, ToolResponse
+from vimini.common.backends.base import TokenUsage, ToolCall, ToolResponse
 from vimini.common.backends.anthropic_backend import (
+    ANTHROPIC_MESSAGE_THREADS_BETA,
     AnthropicBackend,
     AnthropicChatSession,
     convert_schema_to_anthropic,
@@ -325,7 +326,7 @@ def test_anthropic_read_sse_stream_error_event():
 
 
 def test_anthropic_chat_session_streaming_and_tools():
-    backend = AnthropicBackend()
+    backend = AnthropicBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="claude-3-5-sonnet-20241022",
         system_instruction="System prompt",
@@ -538,7 +539,7 @@ def test_anthropic_chat_session_thinking_signature_and_redacted_thinking():
 
 
 def test_anthropic_chat_session_unanswered_tool_use_synthesizes_tool_result():
-    backend = AnthropicBackend()
+    backend = AnthropicBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="claude-3-5-sonnet-20241022",
         tools=[{"name": "read_file", "parameters": {}}],
@@ -596,7 +597,7 @@ def test_anthropic_chat_session_unanswered_tool_use_synthesizes_tool_result():
 
 
 def test_anthropic_chat_session_role_dict_inputs_preserve_invariants():
-    backend = AnthropicBackend()
+    backend = AnthropicBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="claude-3-5-sonnet-20241022",
         tools=[{"name": "read_file", "parameters": {}}],
@@ -648,7 +649,7 @@ def test_anthropic_chat_session_role_dict_inputs_preserve_invariants():
 
 
 def test_anthropic_chat_session_tool_response_without_call_id():
-    backend = AnthropicBackend()
+    backend = AnthropicBackend(use_stateful_api=False)
     session = backend.create_chat(model="claude-3-5-sonnet-20241022")
 
     # Turn 1: assistant emits tool_use with id 'toolu_hist_99'
@@ -709,7 +710,7 @@ def test_anthropic_chat_session_tool_response_without_call_id():
 
 
 def test_anthropic_chat_session_multiple_tool_calls():
-    backend = AnthropicBackend()
+    backend = AnthropicBackend(use_stateful_api=False)
     session = backend.create_chat(
         model="claude-3-5-sonnet-20241022",
         tools=[
@@ -873,3 +874,680 @@ def test_anthropic_backend_keyless_allowed():
     assert backend.api_key is None
     assert backend.base_url == "http://localhost:8000"
     assert backend.api_base_url == "http://localhost:8000/v1"
+
+
+# --- Phase 4: Anthropic Message Threads (Stateful Sessions & Fallback) Tests ---
+
+
+def _encode_anthropic_sse(events):
+    return io.BytesIO(
+        b"".join(f"data: {json.dumps(ev)}\n\n".encode("utf-8") for ev in events)
+    )
+
+
+def test_anthropic_make_request_merges_beta_headers_without_mutating_config():
+    backend = AnthropicBackend(
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant-test",
+        headers={"Anthropic-Beta": "interleaved-thinking-2025-05-14"},
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = b'{"status": "ok"}'
+
+    with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
+        backend._make_request(
+            "/messages",
+            data={"model": "claude-opus-5-5"},
+            extra_headers={"anthropic-beta": ANTHROPIC_MESSAGE_THREADS_BETA},
+        )
+        req = mock_urlopen.call_args[0][0]
+        assert (
+            req.headers["Anthropic-beta"]
+            == f"interleaved-thinking-2025-05-14,{ANTHROPIC_MESSAGE_THREADS_BETA}"
+        )
+        # Duplicate beta values are deduplicated and self.headers is untouched
+        backend._make_request(
+            "/messages",
+            data={"model": "claude-opus-5-5"},
+            extra_headers={
+                "anthropic-beta": f"interleaved-thinking-2025-05-14,{ANTHROPIC_MESSAGE_THREADS_BETA}"
+            },
+        )
+        req2 = mock_urlopen.call_args[0][0]
+        assert (
+            req2.headers["Anthropic-beta"]
+            == f"interleaved-thinking-2025-05-14,{ANTHROPIC_MESSAGE_THREADS_BETA}"
+        )
+
+    assert backend.headers == {"Anthropic-Beta": "interleaved-thinking-2025-05-14"}
+
+
+def test_anthropic_message_threads_multiturn_chaining_tools_and_usage():
+    backend = AnthropicBackend(
+        api_key="sk-ant-test",
+        config={"max_tokens": 8192, "thinking_budget_tokens": 2048},
+        use_stateful_api=True,
+    )
+    session = backend.create_chat(
+        model="claude-opus-5-5",
+        system_instruction="Be concise.",
+        tools=[{"name": "read_file", "description": "Read", "parameters": {}}],
+    )
+    assert session.get_session_mode() == "stateful (threads)"
+
+    # Turn 1: create thread -> thinking + text + tool_use + usage
+    turn1_stream = _encode_anthropic_sse(
+        [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "usage": {
+                        "input_tokens": 200,
+                        "cache_creation_input_tokens": 300,
+                        "output_tokens": 1,
+                    },
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "Inspecting file..."},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig_1"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": "Reading a.py."},
+            },
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "read_file",
+                    "input": {},
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": '{"filepath": "a.py"}',
+                },
+            },
+            {"type": "content_block_stop", "index": 2},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 55},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+    # Turn 2: continue with tool_result delta
+    turn2_stream = _encode_anthropic_sse(
+        [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_2",
+                    "role": "assistant",
+                    "usage": {
+                        "input_tokens": 50,
+                        "cache_read_input_tokens": 520,
+                        "output_tokens": 1,
+                    },
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "File contains hello."},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 20},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+    # Turn 3: continue with follow-up user prompt delta
+    turn3_stream = _encode_anthropic_sse(
+        [
+            {
+                "type": "message_start",
+                "message": {"id": "msg_3", "role": "assistant"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "You're welcome!"},
+            },
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+    recorded = []
+    streams = iter([turn1_stream, turn2_stream, turn3_stream])
+
+    def fake_make_request(endpoint, data=None, stream=False, extra_headers=None):
+        recorded.append((endpoint, dict(data or {}), dict(extra_headers or {})))
+        return next(streams)
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        chunks1 = list(session.send_message_stream("Read a.py"))
+        chunks2 = list(
+            session.send_message_stream(
+                [ToolResponse(name="read_file", response="hello", call_id="toolu_1")]
+            )
+        )
+        chunks3 = list(session.send_message_stream("Thanks"))
+
+    # Verify Turn 1 chunks & create payload
+    assert chunks1[0].thought == "Inspecting file..."
+    assert chunks1[1].text == "Reading a.py."
+    assert chunks1[2].tool_calls == [
+        ToolCall(name="read_file", args={"filepath": "a.py"}, call_id="toolu_1")
+    ]
+    assert chunks1[2].usage == TokenUsage(
+        input_tokens=500,
+        output_tokens=55,
+        cache_creation_tokens=300,
+        total_tokens=555,
+    )
+    ep1, p1, h1 = recorded[0]
+    assert ep1 == "/messages"
+    assert h1 == {"anthropic-beta": ANTHROPIC_MESSAGE_THREADS_BETA}
+    assert p1["thread"] == {"type": "create"}
+    assert p1["system"] == "Be concise."
+    assert p1["tools"][0]["name"] == "read_file"
+    assert p1["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert p1["messages"] == [{"role": "user", "content": "Read a.py"}]
+
+    # Verify Turn 2 sent ONLY tool_result delta, omitted system/tools, kept fixed fields
+    assert chunks2[0].text == "File contains hello."
+    assert chunks2[1].usage == TokenUsage(
+        input_tokens=570,
+        output_tokens=20,
+        cache_read_tokens=520,
+        total_tokens=590,
+    )
+    ep2, p2, h2 = recorded[1]
+    assert ep2 == "/messages"
+    assert h2 == {"anthropic-beta": ANTHROPIC_MESSAGE_THREADS_BETA}
+    assert p2["thread"] == {"type": "continue", "previous_message_id": "msg_1"}
+    assert "system" not in p2
+    assert "tools" not in p2
+    assert p2["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert p2["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": "hello",
+                }
+            ],
+        }
+    ]
+
+    # Verify Turn 3 sent ONLY new user message delta + previous_message_id="msg_2"
+    assert chunks3[0].text == "You're welcome!"
+    ep3, p3, h3 = recorded[2]
+    assert ep3 == "/messages"
+    assert h3 == {"anthropic-beta": ANTHROPIC_MESSAGE_THREADS_BETA}
+    assert p3["thread"] == {"type": "continue", "previous_message_id": "msg_2"}
+    assert "system" not in p3
+    assert "tools" not in p3
+    assert p3["messages"] == [{"role": "user", "content": "Thanks"}]
+
+    # Local shadow history stays complete and accurate for telemetry & replay
+    assert session.get_session_mode() == "stateful (threads)"
+    stats = session.get_history_stats()
+    assert stats["message_count"] == 6
+    assert stats["role_counts"] == {"user": 3, "assistant": 3}
+
+
+def test_anthropic_message_threads_turn1_unsupported_falls_back_and_sticks():
+    backend = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session = backend.create_chat(
+        model="claude-opus-5-5",
+        system_instruction="Sys",
+        tools=[{"name": "read_file", "parameters": {}}],
+    )
+
+    recorded = []
+
+    def fake_make_request(endpoint, data=None, stream=False, extra_headers=None):
+        recorded.append((dict(data or {}), dict(extra_headers or {})))
+        if "thread" in (data or {}):
+            raise RuntimeError(
+                'Anthropic HTTP error 400: {"type": "error", "error": {"type": "invalid_request_error", "message": "HIPAA enabled", "details": {"error_code": "thread_unsupported_request", "unsupported": ["hipaa"]}}}'
+            )
+        return _encode_anthropic_sse(
+            [
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "stateless reply"},
+                },
+                {"type": "message_stop"},
+            ]
+        )
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        c1 = list(session.send_message_stream("Hello"))
+        c2 = list(session.send_message_stream("Follow up"))
+
+        # New session on same backend skips threading immediately
+        session2 = backend.create_chat(model="claude-opus-5-5")
+        assert session2.get_session_mode() == "stateless"
+        c3 = list(session2.send_message_stream("Hi again"))
+
+    assert c1[0].text == "stateless reply"
+    assert c2[0].text == "stateless reply"
+    assert c3[0].text == "stateless reply"
+    assert backend._supports_message_threads is False
+    assert session.get_session_mode() == "stateless"
+
+    # Only the very first request attempted thread: create
+    assert len(recorded) == 4
+    assert recorded[0][0]["thread"] == {"type": "create"}
+    assert recorded[0][1] == {"anthropic-beta": ANTHROPIC_MESSAGE_THREADS_BETA}
+    for payload, headers in recorded[1:]:
+        assert "thread" not in payload
+        assert headers == {}
+
+    # User message was NOT duplicated on fallback
+    assert recorded[1][0]["messages"] == [{"role": "user", "content": "Hello"}]
+    assert recorded[1][0]["system"] == "Sys"
+
+
+def test_anthropic_message_threads_auth_model_and_stateless_errors_do_not_disable():
+    # 401 auth error must NOT disable message threads
+    backend1 = AnthropicBackend(api_key="bad-key", use_stateful_api=True)
+    session1 = backend1.create_chat(model="claude-opus-5-5")
+    with (
+        patch.object(
+            backend1,
+            "_make_request",
+            side_effect=RuntimeError("Anthropic HTTP error 401: Unauthorized"),
+        ),
+        pytest.raises(RuntimeError, match="HTTP error 401"),
+    ):
+        list(session1.send_message_stream("Hi"))
+    assert backend1._supports_message_threads is True
+    assert session1.get_session_mode() == "stateful (threads)"
+
+    # 404 model not found (no thread_not_found) must NOT disable or retry
+    backend2 = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session2 = backend2.create_chat(model="nonexistent-model")
+    with (
+        patch.object(
+            backend2,
+            "_make_request",
+            side_effect=RuntimeError(
+                'Anthropic HTTP error 404: {"type": "error", "error": {"type": "not_found_error", "message": "model: nonexistent-model"}}'
+            ),
+        ) as mock_req2,
+        pytest.raises(RuntimeError, match="HTTP error 404"),
+    ):
+        list(session2.send_message_stream("Hi"))
+    assert mock_req2.call_count == 1
+    assert backend2._supports_message_threads is True
+
+    # 400 error that ALSO fails statelessly (e.g. bad max_tokens) must NOT disable threading
+    backend3 = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session3 = backend3.create_chat(model="claude-opus-5-5")
+    with (
+        patch.object(
+            backend3,
+            "_make_request",
+            side_effect=RuntimeError("Anthropic HTTP error 400: max_tokens too large"),
+        ),
+        pytest.raises(RuntimeError, match="max_tokens too large"),
+    ):
+        list(session3.send_message_stream("Hi"))
+    assert backend3._supports_message_threads is True
+
+
+def test_anthropic_message_threads_expired_replay_and_continue_unthreaded_degradation():
+    backend = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session = backend.create_chat(
+        model="claude-opus-5-5",
+        system_instruction="Be concise.",
+        tools=[{"name": "read_file", "parameters": {}}],
+    )
+
+    recorded = []
+    turn_counter = {"n": 0}
+
+    def fake_make_request(endpoint, data=None, stream=False, extra_headers=None):
+        recorded.append((dict(data or {}), dict(extra_headers or {})))
+        thread = (data or {}).get("thread")
+        # Simulate expired thread on continue from msg_1, and also on continue from msg_2
+        if isinstance(thread, dict) and thread.get("type") == "continue":
+            raise RuntimeError(
+                'Anthropic HTTP error 404: {"type": "error", "error": {"type": "not_found_error", "message": "Thread not found", "details": {"error_code": "thread_not_found"}}}'
+            )
+        turn_counter["n"] += 1
+        n = turn_counter["n"]
+        return _encode_anthropic_sse(
+            [
+                {"type": "message_start", "message": {"id": f"msg_{n}"}},
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": f"Reply {n}"},
+                },
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                {"type": "message_stop"},
+            ]
+        )
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        # Turn 1: create -> msg_1
+        c1 = list(session.send_message_stream("Turn 1"))
+        assert c1[0].text == "Reply 1"
+        assert session.get_session_mode() == "stateful (threads)"
+
+        # Turn 2: continue(msg_1) gets 404 thread_not_found -> replays full shadow history in new create -> msg_2
+        c2 = list(session.send_message_stream("Turn 2"))
+        assert c2[0].text == "Reply 2"
+        assert session.get_session_mode() == "stateful (threads)"
+        assert session._last_message_id == "msg_2"
+
+        # Turn 3: continue(msg_2) immediately after replay STILL gets 404 thread_not_found ->
+        # degrades this session to stateless without disabling backend-wide support
+        c3 = list(session.send_message_stream("Turn 3"))
+        assert c3[0].text == "Reply 3"
+        assert session.get_session_mode() == "stateless"
+        assert backend._supports_message_threads is True
+
+    # Call 0: Turn 1 create
+    assert recorded[0][0]["thread"] == {"type": "create"}
+    # Call 1: Turn 2 continue(msg_1) -> 404
+    assert recorded[1][0]["thread"] == {
+        "type": "continue",
+        "previous_message_id": "msg_1",
+    }
+    # Call 2: Turn 2 replay create with full shadow history + system + tools
+    assert recorded[2][0]["thread"] == {"type": "create"}
+    assert recorded[2][0]["system"] == "Be concise."
+    assert recorded[2][0]["tools"][0]["name"] == "read_file"
+    assert recorded[2][0]["messages"] == [
+        {"role": "user", "content": "Turn 1"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Reply 1"}]},
+        {"role": "user", "content": "Turn 2"},
+    ]
+    # Call 3: Turn 3 continue(msg_2) -> 404
+    assert recorded[3][0]["thread"] == {
+        "type": "continue",
+        "previous_message_id": "msg_2",
+    }
+    # Call 4: Turn 3 stateless fallback with full shadow history and no thread/beta header
+    assert "thread" not in recorded[4][0]
+    assert recorded[4][1] == {}
+    assert recorded[4][0]["messages"] == [
+        {"role": "user", "content": "Turn 1"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Reply 1"}]},
+        {"role": "user", "content": "Turn 2"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Reply 2"}]},
+        {"role": "user", "content": "Turn 3"},
+    ]
+
+
+def test_anthropic_message_threads_stream_error_refusal_and_fallback_reset():
+    backend = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session = backend.create_chat(model="claude-opus-5-5", system_instruction="Sys")
+
+    recorded = []
+
+    turn1 = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_good"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "OK"},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+    )
+    # Turn 2 errors mid-stream before message_stop: must NOT overwrite msg_good
+    turn2_err = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_broken"}},
+            {
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "boom"},
+            },
+        ]
+    )
+    # Turn 3 gets refusal: must clear _last_message_id so Turn 4 starts a new create thread
+    turn3_refusal = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_refused"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Cannot do that."},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "refusal"}},
+            {"type": "message_stop"},
+        ]
+    )
+    # Turn 4 gets fallback_message in usage.iterations: must also clear _last_message_id
+    turn4_fallback = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_fb"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Fallback reply"},
+            },
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {
+                    "output_tokens": 5,
+                    "iterations": [
+                        {"type": "fallback_message", "model": "claude-sonnet-5-5"}
+                    ],
+                },
+            },
+            {"type": "message_stop"},
+        ]
+    )
+    turn5_fresh = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_fresh"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Fresh thread ok"},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+    )
+
+    streams = iter([turn1, turn2_err, turn3_refusal, turn4_fallback, turn5_fresh])
+
+    def fake_make_request(endpoint, data=None, stream=False, extra_headers=None):
+        recorded.append(dict(data or {}))
+        return next(streams)
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        list(session.send_message_stream("Turn 1"))
+        assert session._last_message_id == "msg_good"
+
+        with pytest.raises(RuntimeError, match="boom"):
+            list(session.send_message_stream("Turn 2"))
+        # Stream error must not overwrite _last_message_id with msg_broken
+        assert session._last_message_id == "msg_good"
+
+        # Turn 3 triggers a new create because Turn 2 left a pending user message
+        list(session.send_message_stream("Turn 3"))
+        assert recorded[2]["thread"] == {"type": "create"}
+        # Refusal clears _last_message_id
+        assert session._last_message_id is None
+
+        # Turn 4 starts a fresh create thread; fallback_message also clears _last_message_id
+        list(session.send_message_stream("Turn 4"))
+        assert recorded[3]["thread"] == {"type": "create"}
+        assert recorded[3]["system"] == "Sys"
+        assert session._last_message_id is None
+
+        # Turn 5 starts a fresh create thread and establishes msg_fresh
+        list(session.send_message_stream("Turn 5"))
+        assert recorded[4]["thread"] == {"type": "create"}
+        assert session._last_message_id == "msg_fresh"
+
+
+def test_anthropic_message_threads_unanswered_tool_use_synthesizes_in_delta():
+    backend = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session = backend.create_chat(
+        model="claude-opus-5-5",
+        tools=[{"name": "read_file", "parameters": {}}],
+    )
+
+    turn1 = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_t1"}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_cancel_1",
+                    "name": "read_file",
+                    "input": {"filepath": "foo.py"},
+                },
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ]
+    )
+    turn2 = _encode_anthropic_sse(
+        [
+            {"type": "message_start", "message": {"id": "msg_t2"}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Cancelled."},
+            },
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+    )
+
+    recorded = []
+    streams = iter([turn1, turn2])
+
+    def fake_make_request(endpoint, data=None, stream=False, extra_headers=None):
+        recorded.append(dict(data or {}))
+        return next(streams)
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        list(session.send_message_stream("Read foo.py"))
+        list(session.send_message_stream("Cancel that"))
+
+    assert recorded[1]["thread"] == {
+        "type": "continue",
+        "previous_message_id": "msg_t1",
+    }
+    assert recorded[1]["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_cancel_1",
+                    "content": "Tool call not executed.",
+                    "is_error": True,
+                },
+                {"type": "text", "text": "Cancel that"},
+            ],
+        }
+    ]
+
+
+def test_anthropic_message_threads_continue_already_continued_replays():
+    backend = AnthropicBackend(api_key="sk-ant-test", use_stateful_api=True)
+    session = backend.create_chat(model="claude-opus-5-5", system_instruction="Sys")
+
+    recorded = []
+
+    def fake_make_request(endpoint, data=None, stream=False, extra_headers=None):
+        recorded.append(dict(data or {}))
+        thread = (data or {}).get("thread")
+        if (
+            isinstance(thread, dict)
+            and thread.get("type") == "continue"
+            and thread.get("previous_message_id") == "msg_1"
+        ):
+            raise RuntimeError(
+                'Anthropic HTTP error 400: {"type": "error", "error": {"type": "invalid_request_error", "message": "already continued", "details": {"error_code": "thread_already_continued"}}}'
+            )
+        msg_id = "msg_1" if len(recorded) == 1 else "msg_2"
+        return _encode_anthropic_sse(
+            [
+                {"type": "message_start", "message": {"id": msg_id}},
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": f"ok {msg_id}"},
+                },
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+                {"type": "message_stop"},
+            ]
+        )
+
+    with patch.object(backend, "_make_request", side_effect=fake_make_request):
+        c1 = list(session.send_message_stream("Turn 1"))
+        c2 = list(session.send_message_stream("Turn 2"))
+
+    assert c1[0].text == "ok msg_1"
+    assert c2[0].text == "ok msg_2"
+    assert session._last_message_id == "msg_2"
+    assert recorded[2]["thread"] == {"type": "create"}
+    assert recorded[2]["system"] == "Sys"
+    assert len(recorded[2]["messages"]) == 3
