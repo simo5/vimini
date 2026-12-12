@@ -242,7 +242,8 @@ class BaseChatSession(ABC):
     def get_session_mode(self) -> str:
         """
         Returns the active API mode for this chat session (for example,
-        'stateless', 'stateful (responses)', or 'stateful (interactions)').
+        'stateless', 'stateful (responses)', 'stateful (interactions)',
+        or 'stateful (threads)').
         """
         return "stateless"
 

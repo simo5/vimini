@@ -63,10 +63,11 @@ Global config (~/.var/vimini/config.json, editable via :ViminiGlobalConfig):
 use_stateful_api
     Boolean (default: true). When enabled, multi-turn chat sessions prefer
     stateful server-side APIs when supported (OpenAI Responses API with
-    previous_response_id or Gemini Interactions API with
-    previous_interaction_id) and automatically fall back to stateless
-    endpoints when unsupported. Set to false globally or per backend to
-    disable server-side turn storage.
+    previous_response_id, Gemini Interactions API with
+    previous_interaction_id, or Anthropic Message Threads on /v1/messages
+    with previous_message_id) and automatically replay or fall back to
+    stateless endpoints when unsupported. Set to false globally or per
+    backend to disable server-side turn storage.
 
 web_fetch_timeout / web_fetch_max_bytes / web_fetch_allow_http /
 web_fetch_allowed_domains / web_fetch_blocked_domains

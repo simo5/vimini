@@ -512,9 +512,10 @@ every user turn and every tool-call round-trip, the agent process serializes
 and re-uploads the full accumulated conversation history.
 
 When a provider offers a stateful server-side conversation API (such as
-OpenAI's Responses API with `previous_response_id` or Google's Gemini
-Interactions API with `previous_interaction_id`), sending only the new turn or
-tool-output delta reduces request payload size, simplifies tool-call chaining,
+OpenAI's Responses API with `previous_response_id`, Google's Gemini
+Interactions API with `previous_interaction_id`, or Anthropic's Message Threads
+beta on `/v1/messages` with `previous_message_id`), sending only the new turn
+or tool-output delta reduces request payload size, simplifies tool-call chaining,
 and lets the server manage turn state while preserving automatic fallback to
 stateless endpoints for proxies and providers that do not support stateful
 sessions.
@@ -591,10 +592,34 @@ sessions.
      `function_result` payloads; fall back cleanly to `client.chats.create(...)`
      when the SDK lacks `interactions` or the endpoint/model rejects it.
 
-3. **`anthropic` / `AnthropicBackend` (`python3/vimini/common/backends/anthropic_backend.py`)**
-   - Anthropic's `/v1/messages` API is stateless; remain on
-     `AnthropicChatSession` without extra probes (pair with explicit prompt
-     caching from the compaction plan above).
+3. **`anthropic` / `AnthropicBackend` (`python3/vimini/common/backends/anthropic_backend.py`) — Anthropic Message Threads (Beta)**
+   - Send header `anthropic-beta: message-threads-2026-08-12` (merged cleanly
+     with any user-configured `anthropic-beta` values) on `/v1/messages`
+     streaming chat requests when `use_stateful_api=True`.
+   - **Turn 1 (`create`)**: Send the full `messages`, `system`, `tools`, and
+     fixed fields (`model`, `thinking`, etc.) with
+     `"thread": {"type": "create"}`. Capture the response `id` from SSE
+     `message_start` and advance `_last_message_id` only after `message_stop`
+     completes cleanly (and not on `stop_reason: "refusal"` or fallback model
+     responses).
+   - **Subsequent turns & tool round-trips (`continue`)**: Send only the new
+     delta `messages` (next user turn or `tool_result` blocks) with
+     `"thread": {"type": "continue", "previous_message_id": self._last_message_id}`
+     and **omit** `system` and `tools` (create-only fields).
+   - **Short-lived TTL & replay**: Keep the full local shadow `self.messages`.
+     If a `continue` request fails with `404` (`thread_not_found`) or `400`
+     (`thread_already_continued`, `thread_continue_in_flight`,
+     `thread_fingerprint_mismatch`), replay the full shadow `self.messages`
+     plus `system` and `tools` in a fresh `"thread": {"type": "create"}`
+     request. If a `continue` immediately following a replay still returns
+     `thread_not_found`, degrade that session to stateless `/v1/messages`
+     without disabling threading backend-wide.
+   - **Capability fallback**: Track `_supports_message_threads` on
+     `AnthropicBackend`. If turn 1 fails with an unsupported-thread error
+     (`thread_unsupported_request`, HIPAA/Inference hooks, or third-party proxy
+     `400`/`422`/`405`/`501`) and a stateless retry without `thread` or the
+     beta header succeeds, cache `_supports_message_threads = False` and fall
+     back to stateless `/v1/messages`.
 
 ### Edge Cases, Privacy & Observability
 
@@ -606,7 +631,8 @@ sessions.
   can be disabled via `"use_stateful_api": false`.
 - **Telemetry (`:ViminiStatus`)**: Add `get_session_mode()` on
   `BaseChatSession` (e.g., `"stateful (responses)"`, `"stateful (interactions)"`,
-  or `"stateless"`), expose it in `ChatSession.get_status_snapshot()`, and
+  `"stateful (threads)"`, or `"stateless"`), expose it in
+  `ChatSession.get_status_snapshot()`, and
   display it in `python3/vimini/status.py`.
 
 ### Implementation Plan
@@ -627,10 +653,17 @@ sessions.
    - Implement runtime `client.interactions` detection,
      `previous_interaction_id` chaining, tool-response deltas, and fallback to
      `client.chats.create(...)`.
-4. **Phase 4 — Tests & Documentation**
+4. **Phase 4 — Anthropic Message Threads (`AnthropicBackend`)**
+   - Implement `/v1/messages` Message Threads beta header merging,
+     `thread: create` / `thread: continue` streaming, `message_start`/`message_stop`
+     ID tracking, shadow-history replay on `thread_not_found` (with
+     `continue_unthreaded` degradation on repeated failure), and turn-1
+     capability fallback to stateless `/v1/messages`.
+5. **Phase 5 — Tests & Documentation**
    - Add unit tests for config defaults/validation/UI, Responses API streaming,
      tool calls, fallback stickiness, mid-session recovery, usage extraction,
-     Gemini capability detection/fallback, and `:ViminiStatus` display.
+     Gemini capability detection/fallback, Anthropic Message Threads streaming,
+     replay/fallback, and `:ViminiStatus` display.
    - Update `README.md` and `doc/vimini.txt`.
 
 ### Open Questions / Future Extensions
