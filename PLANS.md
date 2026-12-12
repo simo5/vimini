@@ -5,24 +5,25 @@ enhancements.
 
 ---
 
-## Controlled `curl` Web Query Tool for the Agent
+## Controlled Web Query Tool for the Agent
 
 ### Motivation
 
 Allow the Vimini chat agent to query web URLs (for example, library
 documentation, RFCs, API specifications, issue trackers, or release notes)
-using `curl` in a strictly controlled, auditable, and safe manner—without
-exposing arbitrary shell execution or unrestricted `curl` flags.
+using Python's `requests` module in a strictly controlled, auditable, and safe
+manner—without exposing arbitrary shell execution or spawning external `curl`
+subprocesses.
 
 ### Goals & Design Principles
 
-- **Fail-closed by default**: Network access by the agent should be disabled or
-  require explicit user approval unless configured otherwise.
-- **Structured tool interface**: Expose a dedicated tool (e.g., `fetch_url` or
-  `curl_url`) with constrained parameters rather than passing raw `curl`
-  command strings from the model.
-- **No third-party dependencies**: Use the system `curl` binary via
-  `subprocess.run([...], shell=False)` together with Python standard library
+- **Fail-closed by default**: Per-project web query permission defaults to
+  `"Disabled"` so network access by the agent is completely off unless
+  explicitly enabled for a project (`"Ask"` or `"Allow"`).
+- **Structured tool interface**: Expose a dedicated `fetch_url` tool with
+  constrained parameters rather than arbitrary command strings or headers.
+- **Pure Python HTTP via `requests`**: Use Python's `requests` module (gracefully
+  handling absence if not installed) together with Python standard library
   helpers (`urllib.parse`, `ipaddress`, `socket`, `html.parser`).
 - **Defense in depth**: Guard against shell injection, local file disclosure,
   credential leakage, SSRF/DNS rebinding, oversized downloads, and indirect
@@ -43,35 +44,40 @@ or enabled when permitted by configuration):
   selected response headers (such as status code, `Content-Type`,
   `Content-Length`, `Location`) alongside the body.
 
-### Controlled `curl` Execution & Security Guardrails
+### Controlled `requests` Execution & Security Guardrails
 
-1. **Argument Construction (`shell=False`)**
-   - Always invoke `curl` with an explicit argument list, never via a shell.
-   - Pass `-q` (disable `.curlrc`) as the **first** argument so local user
-     config, proxies, credentials, or cookies are never implicitly loaded.
-   - Pass `--` immediately before the URL so a URL starting with `-` cannot be
-     interpreted as a flag.
-   - Never expose flags that read or write the filesystem (`-o`, `-O`, `-T`,
-     `-K`, `-d @...`, `-F`, `-b`, `-c`, `-n`, `--netrc`).
-   - Use `--proto =https` (or `=http,https` only when HTTP is explicitly
-     enabled), `--silent`, `--show-error`, `--connect-timeout`, `--max-time`,
-     and `--max-filesize`.
+1. **Isolated `requests.Session` Configuration**
+   - Always execute requests in Python using a fresh `requests.Session()`—never
+     invoke a shell or external binary.
+   - Set `session.trust_env = False` so local `.netrc` credentials, environment
+     proxies (`HTTP_PROXY`/`HTTPS_PROXY`), and implicit CA/auth settings are
+     never implicitly loaded.
+   - Clear cookies before and between requests and never persist cookies across
+     calls.
+   - Enforce TLS certificate verification (`verify=True`), disable automatic
+     redirects (`allow_redirects=False`), stream responses (`stream=True`), and
+     pass explicit `(connect_timeout, read_timeout)` tuples.
+   - Validate the optional `Accept` header (rejecting control characters,
+     CR/LF, and overly long values) and never allow arbitrary headers such as
+     `Authorization` or `Cookie`.
 
-2. **URL, Scheme, and SSRF Protection**
+2. **URL, Scheme, and SSRF Protection (with IP Pinning)**
    - Parse and validate URLs with `urllib.parse.urlparse`.
    - Allow only `https` by default (optional config toggle for `http`). Reject
      `file://`, `ftp://`, `gopher://`, `dict://`, embedded credentials
      (`user:pass@host`), control characters, and newlines.
-   - Resolve the target hostname via `socket.getaddrinfo` before invoking
-     `curl` and reject private, loopback, link-local, multicast, and reserved
-     IP addresses (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`,
-     `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`) using
-     `ipaddress`.
-   - Pin the validated IP address with `--resolve host:port:ip` (avoiding DNS
-     rebinding between validation and connection).
-   - Handle redirects manually in Python (disable `curl` auto-redirect / do not
-     pass `-L`, inspect `3xx` `Location` headers, and re-run full URL, domain
-     allowlist, and SSRF validation on every hop up to a small max hop limit
+   - Resolve the target hostname via `socket.getaddrinfo` before sending the
+     request and reject any private, loopback, link-local, multicast, reserved,
+     unspecified, or non-global IP addresses (`127.0.0.0/8`, `::1`,
+     `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`,
+     `fc00::/7`, `fe80::/10`, IPv4-mapped IPv6 addresses) using `ipaddress`.
+   - Pin the validated IP address in a custom `requests.adapters.HTTPAdapter`
+     / `urllib3` connection subclass (overriding `_dns_host`) while preserving
+     the original hostname for the HTTP `Host` header, TLS SNI, and certificate
+     verification (avoiding DNS rebinding between validation and connection).
+   - Handle redirects manually in Python (`allow_redirects=False`, inspect `3xx`
+     `Location` headers, resolve relative URLs, and re-run full URL, domain
+     allowlist/denylist, and SSRF validation on every hop up to a max hop limit
      such as `5`).
 
 3. **Domain Filtering**
@@ -83,8 +89,9 @@ or enabled when permitted by configuration):
 
 4. **Resource Limits & Output Processing**
    - Enforce connect timeout (e.g., 10s), total timeout (e.g., 30s,
-     configurable within safe bounds), and maximum download size (e.g., 512 KB
-     or 1 MB) both via `curl` (`--max-filesize`) and stdout read caps.
+     configurable within safe bounds), and maximum download size (e.g., 256 KB
+     default, configurable up to 2 MB) by inspecting `Content-Length` and
+     reading streamed response chunks up to the cap before closing the stream.
    - Check `Content-Type` / detect binary payloads and refuse to dump binary
      data into the model context (return status and metadata instead).
    - Truncate overly long text responses cleanly with a clear truncation notice.
@@ -96,16 +103,15 @@ or enabled when permitted by configuration):
 
 Follow Vimini's existing permission and configuration patterns:
 
+- **Per-project control & overrides** in `~/.var/vimini/projects/<project_name>` (`PROJECT_CONFIG_SCHEMA` in `python3/vimini/common/util.py`, editable in `:ViminiConfig`):
+  - `web-fetch-permission`: `"Disabled"` (default), `"Ask"`, or `"Allow"`
+  - `web-fetch-allowed-domains`: optional project-specific domain allowlist
 - **Global defaults** in `~/.var/vimini/config.json` (`python3/vimini/common/config.py`, editable in `:ViminiGlobalConfig`):
-  - `web_fetch_permission`: `"Deny"` (default), `"Ask"`, or `"Allow"`
   - `web_fetch_allowed_domains`: optional list of allowed hostnames/patterns
   - `web_fetch_blocked_domains`: optional list of blocked hostnames/patterns
   - `web_fetch_timeout`: integer seconds (e.g., default `30`, range `1`–`120`)
   - `web_fetch_max_bytes`: integer byte cap (e.g., default `262144`)
   - `web_fetch_allow_http`: boolean (default `false`, HTTPS only)
-- **Per-project overrides** in `~/.var/vimini/projects/<project_name>` (`PROJECT_CONFIG_SCHEMA` in `python3/vimini/common/util.py`, editable in `:ViminiConfig`):
-  - `web-fetch-permission`: `"Global Default"`, `"Deny"`, `"Ask"`, or `"Allow"`
-  - `web-fetch-allowed-domains`: optional project-specific domain allowlist
 - **Interactive approval (`Ask` mode)**:
   - Reuse the existing `tool_use_requested` IPC flow between
     `python3/vimini/agent/chat.py` and `python3/vimini/chat.py`.
@@ -118,9 +124,9 @@ Follow Vimini's existing permission and configuration patterns:
 1. **Core Web Fetch Module (`python3/vimini/common/web.py`)**
    - Implement URL parsing/validation, domain allowlist/denylist matching,
      DNS resolution + SSRF IP filtering, manual redirect loop with per-hop
-     revalidation, `curl` availability check, controlled `subprocess.run`
-     execution with `-q` and `--resolve`, timeout/size capping, and binary
-     content detection.
+     revalidation, `requests` availability check, isolated `requests.Session`
+     (`trust_env=False`, `allow_redirects=False`, `stream=True`) with pinned-IP
+     `HTTPAdapter`, timeout/size capping, and binary content detection.
 2. **Configuration Support**
    - Add global settings and validation in `python3/vimini/common/config.py`
      and interactive editing in `python3/vimini/config.py` (`:ViminiGlobalConfig`).
@@ -133,19 +139,20 @@ Follow Vimini's existing permission and configuration patterns:
      `python3/vimini/chat.py`, plus chat buffer status lines showing fetched
      URLs.
 4. **Tests**
-   - Add unit tests in `tests/` (mocking `subprocess.run` and DNS resolution)
-     covering:
+   - Add unit tests in `tests/` (mocking `requests.Session` and DNS
+     resolution) covering:
      - Scheme rejection (`file://`, `ftp://`, `http://` when disabled)
      - SSRF blocking (loopback, RFC1918, IPv6 ULA/link-local, metadata IP)
      - Redirect revalidation and max-redirect enforcement
      - Domain allowlist / denylist matching
-     - Exact `curl` argv construction (`-q` first, `--proto`, `--resolve`, `--`)
+     - Isolated `requests.Session` configuration (`trust_env=False`,
+       `allow_redirects=False`, `verify=True`, IP pinning adapter)
      - Timeout, max-bytes truncation, binary payload rejection, and missing
-       `curl` binary handling
-     - Permission enforcement (`Deny`, `Ask`, `Allow`) and IPC approval/refusal
+       `requests` module handling
+     - Permission enforcement (`Disabled`, `Ask`, `Allow`) and IPC approval/refusal
 5. **Documentation**
-   - Document configuration options, security controls, and optional `curl`
-     requirement in `README.md` and `doc/vimini.txt`.
+   - Document configuration options, security controls, and optional `requests`
+     Python package requirement in `README.md` and `doc/vimini.txt`.
 
 ### Open Questions / Future Extensions
 

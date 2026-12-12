@@ -68,4 +68,20 @@ use_stateful_api
     endpoints when unsupported. Set to false globally or per backend to
     disable server-side turn storage.
 
+web_fetch_timeout / web_fetch_max_bytes / web_fetch_allow_http /
+web_fetch_allowed_domains / web_fetch_blocked_domains
+    Global safety limits and domain filters for the chat agent's `fetch_url`
+    web query tool (uses Python's `requests` module; requires `pip install
+    requests`). Defaults: timeout 30s (1-120), max_bytes 262144 (1024-2097152),
+    HTTPS only (allow_http false).
+
+Project config (~/.var/vimini/projects/<project>, editable via :ViminiConfig):
+
+web-fetch-permission
+    Choice (default: 'Disabled'; options: 'Disabled', 'Ask', 'Allow').
+    Controls whether the chat agent may use the `fetch_url` web query tool.
+
+web-fetch-allowed-domains
+    Optional per-project allowlist of domains or `*.domain.tld` wildcards.
+
 ==============================================================================

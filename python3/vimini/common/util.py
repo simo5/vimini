@@ -122,6 +122,19 @@ PROJECT_CONFIG_SCHEMA = {
         "type": "choice",
         "choices": ["Global Default", "Off", "Terminal Bell", "aplay"],
     },
+    "web-fetch-permission": {
+        "label": "Web Fetch Permission",
+        "description": "Permission for agent web queries via fetch_url (Disabled, Ask, or Allow)",
+        "default": "Disabled",
+        "type": "choice",
+        "choices": ["Disabled", "Ask", "Allow"],
+    },
+    "web-fetch-allowed-domains": {
+        "label": "Web Fetch Allowed Domains",
+        "description": "Optional comma-separated or JSON list of allowed domains/wildcards (e.g. docs.python.org, *.readthedocs.io)",
+        "default": None,
+        "type": "string",
+    },
 }
 
 
@@ -269,6 +282,30 @@ def get_commit_permission(start_dir=None):
     if val_str in ("allow", "ask", "deny", "user-only"):
         return val_str
     return "user-only"
+
+
+def get_web_fetch_permission(start_dir=None):
+    """
+    Returns normalized web-fetch-permission: 'disabled', 'ask', or 'allow'.
+    Defaults safely to 'disabled' if unset or invalid (fail-closed).
+    """
+    val = get_project_config(
+        "web-fetch-permission", start_dir=start_dir, default="Disabled"
+    )
+    val_str = str(val).strip().lower() if val else "disabled"
+    if val_str in ("disabled", "ask", "allow"):
+        return val_str
+    return "disabled"
+
+
+def get_web_fetch_allowed_domains(start_dir=None):
+    """
+    Returns the configured per-project web-fetch-allowed-domains value
+    (string or list of domain patterns), or None if unset.
+    """
+    return get_project_config(
+        "web-fetch-allowed-domains", start_dir=start_dir, default=None
+    )
 
 
 def create_default_project_data():
