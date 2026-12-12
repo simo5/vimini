@@ -23,6 +23,13 @@ from vimini.common.config import (
     DEFAULT_REVIEW_MAX_TURNS,
     MIN_REVIEW_MAX_TURNS,
     MAX_REVIEW_MAX_TURNS,
+    DEFAULT_WEB_FETCH_TIMEOUT,
+    MIN_WEB_FETCH_TIMEOUT,
+    MAX_WEB_FETCH_TIMEOUT,
+    DEFAULT_WEB_FETCH_MAX_BYTES,
+    MIN_WEB_FETCH_MAX_BYTES,
+    MAX_WEB_FETCH_MAX_BYTES,
+    DEFAULT_WEB_FETCH_ALLOW_HTTP,
     get_default_backend,
     get_global_chat_interaction,
     get_global_chat_notification,
@@ -31,8 +38,16 @@ from vimini.common.config import (
     normalize_review_max_turns,
     get_global_manage_terminal_title,
     get_global_use_stateful_api,
+    get_global_web_fetch_timeout,
+    get_global_web_fetch_max_bytes,
+    get_global_web_fetch_allow_http,
+    get_global_web_fetch_allowed_domains,
+    get_global_web_fetch_blocked_domains,
     get_global_config_path,
     normalize_use_stateful_api,
+    normalize_web_fetch_timeout,
+    normalize_web_fetch_max_bytes,
+    normalize_web_fetch_domains,
     parse_positive_int,
     save_global_config,
     set_global_config,
@@ -252,6 +267,84 @@ def _draw_global_config_listing(config_data, config_path=None):
         lines,
         line_map,
         "    # Use stateful server-side chat APIs when supported (stores turns on provider servers; On or Off)",
+    )
+    raw_web_timeout = config_data.get("web_fetch_timeout")
+    web_timeout_disp = (
+        str(raw_web_timeout)
+        if raw_web_timeout is not None
+        else f"{DEFAULT_WEB_FETCH_TIMEOUT} (default)"
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  web_fetch_timeout = {web_timeout_disp}",
+        ("global", "web_fetch_timeout"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"    # Timeout in seconds for agent web queries ({MIN_WEB_FETCH_TIMEOUT}-{MAX_WEB_FETCH_TIMEOUT})",
+    )
+    raw_web_max_bytes = config_data.get("web_fetch_max_bytes")
+    web_max_bytes_disp = (
+        str(raw_web_max_bytes)
+        if raw_web_max_bytes is not None
+        else f"{DEFAULT_WEB_FETCH_MAX_BYTES} (default)"
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  web_fetch_max_bytes = {web_max_bytes_disp}",
+        ("global", "web_fetch_max_bytes"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"    # Maximum response bytes for agent web queries ({MIN_WEB_FETCH_MAX_BYTES}-{MAX_WEB_FETCH_MAX_BYTES})",
+    )
+    raw_web_allow_http = config_data.get("web_fetch_allow_http")
+    if raw_web_allow_http is not None:
+        web_allow_http_disp = (
+            "On" if get_global_web_fetch_allow_http(config_data) else "Off"
+        )
+    else:
+        web_allow_http_disp = "Off (default)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  web_fetch_allow_http = {web_allow_http_disp}",
+        ("global", "web_fetch_allow_http"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Allow plain HTTP URLs in addition to HTTPS for agent web queries (On or Off)",
+    )
+    allowed_domains = get_global_web_fetch_allowed_domains(config_data)
+    allowed_disp = ", ".join(allowed_domains) if allowed_domains else "(any)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  web_fetch_allowed_domains = {allowed_disp}",
+        ("global", "web_fetch_allowed_domains"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Optional allowlist of domains/wildcards (e.g. docs.python.org, *.readthedocs.io)",
+    )
+    blocked_domains = get_global_web_fetch_blocked_domains(config_data)
+    blocked_disp = ", ".join(blocked_domains) if blocked_domains else "(none)"
+    _add_mapped_line(
+        lines,
+        line_map,
+        f"  web_fetch_blocked_domains = {blocked_disp}",
+        ("global", "web_fetch_blocked_domains"),
+    )
+    _add_mapped_line(
+        lines,
+        line_map,
+        "    # Optional denylist of domains/wildcards always blocked for agent web queries",
     )
     if "active_backend" in config_data:
         active_backend = config_data.get("active_backend", "")
@@ -555,6 +648,94 @@ def edit_global_config_option():
             util.display_message(f"Set 'use_stateful_api' to '{disp}'.")
             return
 
+        if kind == "global" and target[1] == "web_fetch_timeout":
+            current = get_global_web_fetch_timeout(_VIMINI_PENDING_GLOBAL_CONFIG)
+            prompt = (
+                f"Web fetch timeout ({MIN_WEB_FETCH_TIMEOUT}-{MAX_WEB_FETCH_TIMEOUT}, "
+                f"default {DEFAULT_WEB_FETCH_TIMEOUT}): "
+            )
+            new_val_str = _to_str(
+                vim.eval(f"input({_vim_string(prompt)}, {_vim_string(current)})")
+            ).strip()
+            if not new_val_str:
+                _VIMINI_PENDING_GLOBAL_CONFIG.pop("web_fetch_timeout", None)
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(
+                    f"Reset 'web_fetch_timeout' to default ({DEFAULT_WEB_FETCH_TIMEOUT})."
+                )
+                return
+            try:
+                parsed = normalize_web_fetch_timeout(new_val_str)
+                _VIMINI_PENDING_GLOBAL_CONFIG["web_fetch_timeout"] = parsed
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(f"Set 'web_fetch_timeout' to {parsed}.")
+            except ValueError as e:
+                util.display_message(str(e), error=True)
+            return
+
+        if kind == "global" and target[1] == "web_fetch_max_bytes":
+            current = get_global_web_fetch_max_bytes(_VIMINI_PENDING_GLOBAL_CONFIG)
+            prompt = (
+                f"Web fetch max bytes ({MIN_WEB_FETCH_MAX_BYTES}-{MAX_WEB_FETCH_MAX_BYTES}, "
+                f"default {DEFAULT_WEB_FETCH_MAX_BYTES}): "
+            )
+            new_val_str = _to_str(
+                vim.eval(f"input({_vim_string(prompt)}, {_vim_string(current)})")
+            ).strip()
+            if not new_val_str:
+                _VIMINI_PENDING_GLOBAL_CONFIG.pop("web_fetch_max_bytes", None)
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(
+                    f"Reset 'web_fetch_max_bytes' to default ({DEFAULT_WEB_FETCH_MAX_BYTES})."
+                )
+                return
+            try:
+                parsed = normalize_web_fetch_max_bytes(new_val_str)
+                _VIMINI_PENDING_GLOBAL_CONFIG["web_fetch_max_bytes"] = parsed
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(f"Set 'web_fetch_max_bytes' to {parsed}.")
+            except ValueError as e:
+                util.display_message(str(e), error=True)
+            return
+
+        if kind == "global" and target[1] == "web_fetch_allow_http":
+            current = get_global_web_fetch_allow_http(_VIMINI_PENDING_GLOBAL_CONFIG)
+            next_val = not current
+            _VIMINI_PENDING_GLOBAL_CONFIG["web_fetch_allow_http"] = next_val
+            _refresh_global_config_buffer(win, line_num, col)
+            disp = "On" if next_val else "Off"
+            util.display_message(f"Set 'web_fetch_allow_http' to '{disp}'.")
+            return
+
+        if kind == "global" and target[1] in (
+            "web_fetch_allowed_domains",
+            "web_fetch_blocked_domains",
+        ):
+            field = target[1]
+            getter = (
+                get_global_web_fetch_allowed_domains
+                if field == "web_fetch_allowed_domains"
+                else get_global_web_fetch_blocked_domains
+            )
+            current = ", ".join(getter(_VIMINI_PENDING_GLOBAL_CONFIG))
+            prompt = f"{field} (comma-separated, empty to clear): "
+            new_val_str = _to_str(
+                vim.eval(f"input({_vim_string(prompt)}, {_vim_string(current)})")
+            ).strip()
+            if not new_val_str:
+                _VIMINI_PENDING_GLOBAL_CONFIG.pop(field, None)
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(f"Cleared '{field}'.")
+                return
+            try:
+                parsed = normalize_web_fetch_domains(new_val_str, field_name=field)
+                _VIMINI_PENDING_GLOBAL_CONFIG[field] = parsed
+                _refresh_global_config_buffer(win, line_num, col)
+                util.display_message(f"Set '{field}' to {', '.join(parsed)}.")
+            except ValueError as e:
+                util.display_message(str(e), error=True)
+            return
+
         if kind == "global" and target[1] == "active_backend":
             util.display_message(
                 "active_backend is deprecated and ignored; press 'd' to delete it."
@@ -789,6 +970,32 @@ def delete_or_clear_global_config_option():
             _VIMINI_PENDING_GLOBAL_CONFIG["use_stateful_api"] = DEFAULT_USE_STATEFUL_API
             _refresh_global_config_buffer(win, line_num, col)
             util.display_message("Reset 'use_stateful_api' to default ('On').")
+        elif kind == "global" and target[1] == "web_fetch_timeout":
+            _VIMINI_PENDING_GLOBAL_CONFIG.pop("web_fetch_timeout", None)
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(
+                f"Reset 'web_fetch_timeout' to default ({DEFAULT_WEB_FETCH_TIMEOUT})."
+            )
+        elif kind == "global" and target[1] == "web_fetch_max_bytes":
+            _VIMINI_PENDING_GLOBAL_CONFIG.pop("web_fetch_max_bytes", None)
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(
+                f"Reset 'web_fetch_max_bytes' to default ({DEFAULT_WEB_FETCH_MAX_BYTES})."
+            )
+        elif kind == "global" and target[1] == "web_fetch_allow_http":
+            _VIMINI_PENDING_GLOBAL_CONFIG["web_fetch_allow_http"] = (
+                DEFAULT_WEB_FETCH_ALLOW_HTTP
+            )
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message("Reset 'web_fetch_allow_http' to default ('Off').")
+        elif kind == "global" and target[1] in (
+            "web_fetch_allowed_domains",
+            "web_fetch_blocked_domains",
+        ):
+            field = target[1]
+            _VIMINI_PENDING_GLOBAL_CONFIG.pop(field, None)
+            _refresh_global_config_buffer(win, line_num, col)
+            util.display_message(f"Cleared '{field}'.")
         else:
             util.display_message(
                 "default_backend cannot be cleared; select another backend instead."

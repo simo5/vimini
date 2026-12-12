@@ -27,6 +27,9 @@ more without leaving your coding environment.
     ```bash
     pip install google-genai
     ```
+*   Optional: the `requests` Python library (`pip install requests`) if you
+    enable the agent `fetch_url` web query tool for a project (disabled by
+    default).
 *   `git` must be installed and in your `PATH` for the Git-related
     commands.
 *   `ripgrep` (`rg`) must be installed and in your `PATH` for the Ripgrep
@@ -123,7 +126,7 @@ customizations.
     ```
 
 8.  **Project Configuration (`ViminiConfig`)**:
-    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), the maximum number of tool iterations for review agents (`review-max-turns`, 1–200, default fallback to global setting), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`), and per-project `ViminiChat` interaction and notification overrides (`chat-interaction`: `Global Default`, `Pop-up`, or `inline`; `chat-notification`: `Global Default`, `Off`, `Terminal Bell`, or `aplay`). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
+    Configure per-project settings such as whether compilation is needed, shell commands for compiling/building code, running tests, and formatting code when invoked by chat tools (`build_code`, `test_code`, `fix_format`), the maximum timeout in seconds for test execution (`test-timeout`, default `60`, 1–3600s; note that `build_code` and `fix_format` are currently unbounded), the maximum number of tool iterations for review agents (`review-max-turns`, 1–200, default fallback to global setting), permissions for chat-initiated commits (`commit-permission`: `User-Only`, `Ask`, `Allow`, or `Deny`), the directory path where temporary git worktrees can be created (`worktree`), the format of the AI commit trailer (`commit-trailer`, e.g. `'Assisted-by: {model}'` or `'Co-authored-by: {model} <ai@example.com>'`), per-project `ViminiChat` interaction and notification overrides (`chat-interaction`: `Global Default`, `Pop-up`, or `inline`; `chat-notification`: `Global Default`, `Off`, `Terminal Bell`, or `aplay`), and agent web query controls (`web-fetch-permission`: `Disabled`, `Ask`, or `Allow`; `web-fetch-allowed-domains`: optional domain/wildcard allowlist). Project configuration is stored in `~/.var/vimini/projects/<project_name>`:
     ```json
     {
       "version": "0.1",
@@ -137,7 +140,9 @@ customizations.
         "worktree": "~/.var/vimini/worktree",
         "commit-trailer": "Assisted-by: {model}",
         "chat-interaction": "Global Default",
-        "chat-notification": "Global Default"
+        "chat-notification": "Global Default",
+        "web-fetch-permission": "Disabled",
+        "web-fetch-allowed-domains": null
       },
       "files": []
     }
@@ -148,6 +153,13 @@ customizations.
     - `Ask`: The agent may propose commits when appropriate, and the user will be prompted with a confirmation dialog before running the configured `format-command` (if any), staging changes, and opening the commit buffer.
     - `Allow`: The agent may propose commits without a confirmation dialog — Vimini will automatically run the configured `format-command` (when permitted by `format-permission`, rewriting working tree files), stage changes (or amend `HEAD` if requested), and open the interactive commit buffer for user review and finalization.
     - `Deny`: Commits in chat are completely disabled.
+
+    **Agent Web Queries (`web-fetch-permission` & `web-fetch-allowed-domains`):**
+    - `Disabled` (default): The `fetch_url` tool is not registered or permitted for the project.
+    - `Ask`: The agent may request read-only `GET`/`HEAD` web queries via Python's `requests` module; Vimini prompts for confirmation (respecting `chat-interaction` and `chat-notification`) before each request.
+    - `Allow`: The agent may execute `fetch_url` automatically within the configured safety guardrails.
+    - Security guardrails include HTTPS-only by default, embedded-credential rejection, SSRF protection (blocking loopback, RFC1918, link-local/metadata, IPv6 ULA/link-local, and non-global IPs), IP pinning to prevent DNS rebinding, isolated `requests.Session` (`trust_env=False`, TLS verification enabled, no cookie persistence), manual redirect revalidation (max 5 hops), optional domain allowlists/denylists (supports exact hosts and `*.domain.tld` wildcards), timeout and response size caps, binary payload rejection, and untrusted-content delimiters.
+    - Global limits (`web_fetch_timeout`, `web_fetch_max_bytes`, `web_fetch_allow_http`, `web_fetch_allowed_domains`, `web_fetch_blocked_domains`) can be configured in `~/.var/vimini/config.json` or via `:ViminiGlobalConfig`.
 
 9. **Global & Backend Configuration (`~/.var/vimini/config.json`)**:
     Vimini manages global settings and model provider backends in `~/.var/vimini/config.json`. If this file does not exist, Vimini automatically generates a default configuration on startup:
@@ -198,9 +210,9 @@ Opens an interactive configuration editor in a new split window to configure glo
 
 **How to use the global configuration manager:**
 *   Move the cursor to any configuration option or backend line.
-*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `review_max_turns`, enter a positive integer between 1 and 200. On `chat_interaction`, `chat_notification`, `manage_terminal_title`, or `use_stateful_api`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
+*   **`<Enter>` or `e`**: Edits the selected value. On `default_backend`, enter one of the configured backend names. On `review_max_turns`, enter a positive integer between 1 and 200. On `web_fetch_timeout` (1–120s), `web_fetch_max_bytes` (1024–2097152), `web_fetch_allowed_domains`, or `web_fetch_blocked_domains`, enter the new value. On `chat_interaction`, `chat_notification`, `manage_terminal_title`, `use_stateful_api`, or `web_fetch_allow_http`, cycles through available choices (`Pop-up`/`inline`, `Off`/`Terminal Bell`/`aplay`, and `Off`/`On`). On a backend header, rename the backend. Under `UI PREFERENCES`, customize colors (e.g. `thinking_color`, `prompt_color`, `waiting_color`, `service_color`, `error_color`, `prompt_hint_color`, `agent_request_color`).
 *   **`a`**: Adds a new backend and prompts for API type, default model, API key file, and base URL for OpenAI-compatible or Anthropic backends.
-*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `review_max_turns`, `chat_interaction`, `chat_notification`, `manage_terminal_title`, `use_stateful_api`, or a UI preference back to default. The last backend cannot be deleted.
+*   **`d`**: Clears the selected backend field, deletes a backend after confirmation, or resets `review_max_turns`, `chat_interaction`, `chat_notification`, `manage_terminal_title`, `use_stateful_api`, `web_fetch_*`, or a UI preference back to default. The last backend cannot be deleted.
 *   **`r`**: Resets all global configuration options to their last saved state.
 *   **`q`**: Closes the configuration window. If modifications were made, a confirmation prompt asks whether to save changes permanently to `~/.var/vimini/config.json`.
 
