@@ -30,6 +30,15 @@ DEFAULT_CHAT_NOTIFICATION = "Off"
 DEFAULT_MANAGE_TERMINAL_TITLE = False
 DEFAULT_USE_STATEFUL_API = True
 
+DEFAULT_WEB_FETCH_TIMEOUT = 30
+MIN_WEB_FETCH_TIMEOUT = 1
+MAX_WEB_FETCH_TIMEOUT = 120
+
+DEFAULT_WEB_FETCH_MAX_BYTES = 262144
+MIN_WEB_FETCH_MAX_BYTES = 1024
+MAX_WEB_FETCH_MAX_BYTES = 2097152
+DEFAULT_WEB_FETCH_ALLOW_HTTP = False
+
 DEFAULT_UI_CONFIG = {
     "thinking_color": "DarkGray",
     "prompt_color": "DarkBlue",
@@ -263,6 +272,165 @@ def normalize_use_stateful_api(
     raise ValueError(f"{field_label} must be a boolean")
 
 
+def normalize_web_fetch_timeout(value):
+    """
+    Normalizes web_fetch_timeout to an integer between MIN_WEB_FETCH_TIMEOUT
+    and MAX_WEB_FETCH_TIMEOUT, or returns None if value is None.
+    Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Global configuration 'web_fetch_timeout' must be an integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            "Global configuration 'web_fetch_timeout' must be an integer"
+        ) from e
+    if parsed < MIN_WEB_FETCH_TIMEOUT or parsed > MAX_WEB_FETCH_TIMEOUT:
+        raise ValueError(
+            f"Global configuration 'web_fetch_timeout' ({parsed}) must be between "
+            f"{MIN_WEB_FETCH_TIMEOUT} and {MAX_WEB_FETCH_TIMEOUT}"
+        )
+    return parsed
+
+
+def normalize_web_fetch_max_bytes(value):
+    """
+    Normalizes web_fetch_max_bytes to an integer between MIN_WEB_FETCH_MAX_BYTES
+    and MAX_WEB_FETCH_MAX_BYTES, or returns None if value is None.
+    Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(
+            "Global configuration 'web_fetch_max_bytes' must be an integer"
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            "Global configuration 'web_fetch_max_bytes' must be an integer"
+        ) from e
+    if parsed < MIN_WEB_FETCH_MAX_BYTES or parsed > MAX_WEB_FETCH_MAX_BYTES:
+        raise ValueError(
+            f"Global configuration 'web_fetch_max_bytes' ({parsed}) must be between "
+            f"{MIN_WEB_FETCH_MAX_BYTES} and {MAX_WEB_FETCH_MAX_BYTES}"
+        )
+    return parsed
+
+
+def normalize_web_fetch_allow_http(value):
+    """
+    Normalizes web_fetch_allow_http to a boolean (True/False), or returns None
+    if value is None. Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in ("on", "true", "yes", "1"):
+            return True
+        if stripped in ("off", "false", "no", "0"):
+            return False
+    raise ValueError("Global configuration 'web_fetch_allow_http' must be a boolean")
+
+
+def normalize_web_fetch_domains(value, field_name="web_fetch_allowed_domains"):
+    """
+    Normalizes a list (or comma/whitespace-separated string) of domain patterns
+    for web_fetch_allowed_domains / web_fetch_blocked_domains.
+    Returns None if value is None, or a list of lowercase pattern strings.
+    Raises ValueError if invalid.
+    """
+    if value is None:
+        return None
+    from vimini.common.web import WebFetchError, parse_domain_patterns
+
+    try:
+        return parse_domain_patterns(value)
+    except WebFetchError as e:
+        raise ValueError(f"Global configuration '{field_name}': {e}") from e
+
+
+def get_global_web_fetch_timeout(config=None):
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_WEB_FETCH_TIMEOUT
+    if isinstance(config, dict) and config.get("web_fetch_timeout") is not None:
+        try:
+            return normalize_web_fetch_timeout(config.get("web_fetch_timeout"))
+        except ValueError:
+            pass
+    return DEFAULT_WEB_FETCH_TIMEOUT
+
+
+def get_global_web_fetch_max_bytes(config=None):
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_WEB_FETCH_MAX_BYTES
+    if isinstance(config, dict) and config.get("web_fetch_max_bytes") is not None:
+        try:
+            return normalize_web_fetch_max_bytes(config.get("web_fetch_max_bytes"))
+        except ValueError:
+            pass
+    return DEFAULT_WEB_FETCH_MAX_BYTES
+
+
+def get_global_web_fetch_allow_http(config=None):
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return DEFAULT_WEB_FETCH_ALLOW_HTTP
+    if isinstance(config, dict) and config.get("web_fetch_allow_http") is not None:
+        try:
+            return normalize_web_fetch_allow_http(config.get("web_fetch_allow_http"))
+        except ValueError:
+            pass
+    return DEFAULT_WEB_FETCH_ALLOW_HTTP
+
+
+def get_global_web_fetch_allowed_domains(config=None):
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return []
+    if isinstance(config, dict) and config.get("web_fetch_allowed_domains") is not None:
+        try:
+            return normalize_web_fetch_domains(
+                config.get("web_fetch_allowed_domains"), "web_fetch_allowed_domains"
+            )
+        except ValueError:
+            pass
+    return []
+
+
+def get_global_web_fetch_blocked_domains(config=None):
+    if config is None:
+        try:
+            config = get_global_config()
+        except Exception:
+            return []
+    if isinstance(config, dict) and config.get("web_fetch_blocked_domains") is not None:
+        try:
+            return normalize_web_fetch_domains(
+                config.get("web_fetch_blocked_domains"), "web_fetch_blocked_domains"
+            )
+        except ValueError:
+            pass
+    return []
+
+
 def create_default_global_config(default_model=None, api_key_file=None):
     """
     Generates a default v1 configuration dictionary.
@@ -427,6 +595,34 @@ def validate_global_config(config):
     if "use_stateful_api" in config and config["use_stateful_api"] is not None:
         config["use_stateful_api"] = normalize_use_stateful_api(
             config["use_stateful_api"]
+        )
+    if "web_fetch_timeout" in config and config["web_fetch_timeout"] is not None:
+        config["web_fetch_timeout"] = normalize_web_fetch_timeout(
+            config["web_fetch_timeout"]
+        )
+    if "web_fetch_max_bytes" in config and config["web_fetch_max_bytes"] is not None:
+        config["web_fetch_max_bytes"] = normalize_web_fetch_max_bytes(
+            config["web_fetch_max_bytes"]
+        )
+    if "web_fetch_allow_http" in config and config["web_fetch_allow_http"] is not None:
+        config["web_fetch_allow_http"] = normalize_web_fetch_allow_http(
+            config["web_fetch_allow_http"]
+        )
+    if (
+        "web_fetch_allowed_domains" in config
+        and config["web_fetch_allowed_domains"] is not None
+    ):
+        config["web_fetch_allowed_domains"] = normalize_web_fetch_domains(
+            config["web_fetch_allowed_domains"],
+            field_name="web_fetch_allowed_domains",
+        )
+    if (
+        "web_fetch_blocked_domains" in config
+        and config["web_fetch_blocked_domains"] is not None
+    ):
+        config["web_fetch_blocked_domains"] = normalize_web_fetch_domains(
+            config["web_fetch_blocked_domains"],
+            field_name="web_fetch_blocked_domains",
         )
     return config
 

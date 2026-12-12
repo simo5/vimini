@@ -19,6 +19,7 @@ from vimini.common.config import (
 from vimini.common.util import (
     get_project_config,
     get_project_tool_config,
+    get_web_fetch_permission,
     validate_tool_call,
 )
 from vimini.common.sanitize import (
@@ -1079,6 +1080,8 @@ def _request_tool_permission(req_id, tool, cmd=None, project_root=None):
         tool_label = "Format"
     elif tool == "propose_commit":
         tool_label = "Commit"
+    elif tool == "fetch_url":
+        tool_label = "Web Fetch"
     else:
         tool_label = "Test"
 
@@ -1096,6 +1099,14 @@ def _request_tool_permission(req_id, tool, cmd=None, project_root=None):
                 "Allow agent to format, stage changes, and open commit buffer? [y/n]",
             ]
         )
+    elif tool == "fetch_url":
+        cmd = sanitize_single_line(cmd, max_length=MAX_DISPLAY_LINE_LENGTH)
+        popup_content = ["Fetch Web URL?", ""]
+        if cmd:
+            popup_content.append(f"Request: {cmd}")
+        else:
+            popup_content.append("Tool: fetch_url")
+        popup_content.extend(["", "---", "Allow web request? [y/n]"])
     else:
         # Commands come from the model as well; flatten them to one line before
         # embedding them in the popup.
@@ -1126,7 +1137,8 @@ def _request_tool_permission(req_id, tool, cmd=None, project_root=None):
                 prompt_msg = (
                     f"Allow agent to execute {tool_label} command ({cmd or tool})?"
                 )
-                res = vim.eval(f"confirm('{prompt_msg}', \"&Yes\\n&No\", 2)")
+                safe_prompt_msg = prompt_msg.replace("'", "''")
+                res = vim.eval(f"confirm('{safe_prompt_msg}', \"&Yes\\n&No\", 2)")
                 confirmed = int(res) == 1
             except Exception as e2:
                 util.log_info(f"Fallback confirm failed: {e2}")
@@ -1569,6 +1581,14 @@ class ChatChannelHandler(StreamBufferHandler):
                     result.get("subject", "")
                 )
                 req_line = f'\nAgent Requested: propose_commit("{subject}")'
+            elif tool == "fetch_url":
+                safe_method = sanitize_single_line(
+                    result.get("method") or "GET", max_length=16
+                )
+                safe_url = sanitize_single_line(
+                    result.get("url") or "", max_length=MAX_DISPLAY_LINE_LENGTH
+                )
+                req_line = f"\nAgent Requested: fetch_url({safe_method} {safe_url})"
             else:
                 args = result.get("args", {})
                 if isinstance(args, dict):
@@ -1593,6 +1613,48 @@ class ChatChannelHandler(StreamBufferHandler):
                 _open_patch_buffer(temp_file, self.req_id, project_root=project_root)
             elif tool == "propose_commit":
                 self._handle_propose_commit(result, buffer)
+            elif tool == "fetch_url":
+                project_root = _get_project_root(buffer)
+                perm_val = get_web_fetch_permission(start_dir=project_root)
+                if perm_val == "allow":
+                    send_agent_approval(True, self.req_id)
+                elif perm_val == "disabled":
+                    send_agent_approval(False, self.req_id)
+                else:
+                    safe_method = sanitize_single_line(
+                        result.get("method") or "GET", max_length=16
+                    )
+                    safe_url = sanitize_single_line(
+                        result.get("url") or "", max_length=MAX_DISPLAY_LINE_LENGTH
+                    )
+                    target_desc = f"{safe_method} {safe_url}".strip()
+                    interaction_mode = get_chat_interaction_mode(project_root)
+                    if interaction_mode == "inline":
+                        prompt_text = (
+                            f"Fetch URL ({target_desc})? Allow web request? [y/n]"
+                        )
+
+                        def _on_web_answer(_key, is_approved):
+                            status_line = (
+                                "Allowed (Web Fetch)."
+                                if is_approved
+                                else "Denied (Web Fetch)."
+                            )
+                            self._write_inline_status(buffer, status_line)
+                            send_agent_approval(is_approved, self.req_id)
+
+                        self.start_inline_request(
+                            buffer,
+                            prompt_text,
+                            {"y": True, "n": False},
+                            _on_web_answer,
+                            project_root=project_root,
+                        )
+                    else:
+                        approved = _request_tool_permission(
+                            self.req_id, tool, target_desc, project_root=project_root
+                        )
+                        send_agent_approval(approved, self.req_id)
             elif tool in ("build_code", "test_code", "fix_format"):
                 if tool == "build_code":
                     tool_label = "build"
