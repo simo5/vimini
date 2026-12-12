@@ -5,7 +5,11 @@ enhancements.
 
 ---
 
-## Controlled Web Query Tool for the Agent
+## Controlled Web Query Tool for the Agent [Implemented]
+
+**Status:** Implemented — core web fetch module, global and per-project
+configuration, chat agent integration, unit tests, and documentation are
+complete. See *Open Questions / Future Extensions* for optional follow-ups.
 
 ### Motivation
 
@@ -121,38 +125,38 @@ Follow Vimini's existing permission and configuration patterns:
 
 ### Implementation Plan
 
-1. **Core Web Fetch Module (`python3/vimini/common/web.py`)**
-   - Implement URL parsing/validation, domain allowlist/denylist matching,
-     DNS resolution + SSRF IP filtering, manual redirect loop with per-hop
-     revalidation, `requests` availability check, isolated `requests.Session`
-     (`trust_env=False`, `allow_redirects=False`, `stream=True`) with pinned-IP
-     `HTTPAdapter`, timeout/size capping, and binary content detection.
-2. **Configuration Support**
-   - Add global settings and validation in `python3/vimini/common/config.py`
-     and interactive editing in `python3/vimini/config.py` (`:ViminiGlobalConfig`).
-   - Add project-level override fields to `PROJECT_CONFIG_SCHEMA` in
-     `python3/vimini/common/util.py` and `:ViminiConfig`.
-3. **Agent & Vim Chat Integration**
-   - Register the tool declaration and add tool usage/prompt-injection
-     guidelines in `python3/vimini/agent/chat.py`.
-   - Handle `tool_use_requested` permission checks and user confirmation in
-     `python3/vimini/chat.py`, plus chat buffer status lines showing fetched
-     URLs.
-4. **Tests**
-   - Add unit tests in `tests/` (mocking `requests.Session` and DNS
-     resolution) covering:
-     - Scheme rejection (`file://`, `ftp://`, `http://` when disabled)
-     - SSRF blocking (loopback, RFC1918, IPv6 ULA/link-local, metadata IP)
-     - Redirect revalidation and max-redirect enforcement
-     - Domain allowlist / denylist matching
-     - Isolated `requests.Session` configuration (`trust_env=False`,
-       `allow_redirects=False`, `verify=True`, IP pinning adapter)
-     - Timeout, max-bytes truncation, binary payload rejection, and missing
-       `requests` module handling
-     - Permission enforcement (`Disabled`, `Ask`, `Allow`) and IPC approval/refusal
-5. **Documentation**
-   - Document configuration options, security controls, and optional `requests`
-     Python package requirement in `README.md` and `doc/vimini.txt`.
+- [x] **1. Core Web Fetch Module (`python3/vimini/common/web.py`)**
+  - Implement URL parsing/validation, domain allowlist/denylist matching,
+    DNS resolution + SSRF IP filtering, manual redirect loop with per-hop
+    revalidation, `requests` availability check, isolated `requests.Session`
+    (`trust_env=False`, `allow_redirects=False`, `stream=True`) with pinned-IP
+    `HTTPAdapter`, timeout/size capping, and binary content detection.
+- [x] **2. Configuration Support**
+  - Add global settings and validation in `python3/vimini/common/config.py`
+    and interactive editing in `python3/vimini/config.py` (`:ViminiGlobalConfig`).
+  - Add project-level override fields to `PROJECT_CONFIG_SCHEMA` in
+    `python3/vimini/common/util.py` and `:ViminiConfig`.
+- [x] **3. Agent & Vim Chat Integration**
+  - Register the tool declaration and add tool usage/prompt-injection
+    guidelines in `python3/vimini/agent/chat.py`.
+  - Handle `tool_use_requested` permission checks and user confirmation in
+    `python3/vimini/chat.py`, plus chat buffer status lines showing fetched
+    URLs.
+- [x] **4. Tests**
+  - Add unit tests in `tests/` (mocking `requests.Session` and DNS
+    resolution) covering:
+    - [x] Scheme rejection (`file://`, `ftp://`, `http://` when disabled)
+    - [x] SSRF blocking (loopback, RFC1918, IPv6 ULA/link-local, metadata IP)
+    - [x] Redirect revalidation and max-redirect enforcement
+    - [x] Domain allowlist / denylist matching
+    - [x] Isolated `requests.Session` configuration (`trust_env=False`,
+      `allow_redirects=False`, `verify=True`, IP pinning adapter)
+    - [x] Timeout, max-bytes truncation, binary payload rejection, and missing
+      `requests` module handling
+    - [x] Permission enforcement (`Disabled`, `Ask`, `Allow`) and IPC approval/refusal
+- [x] **5. Documentation**
+  - Document configuration options, security controls, and optional `requests`
+    Python package requirement in `README.md` and `doc/vimini.txt`.
 
 ### Open Questions / Future Extensions
 
@@ -171,6 +175,8 @@ Follow Vimini's existing permission and configuration patterns:
 ---
 
 ## Open Buffer Inspection & Content Access for the Agent
+
+**Status:** Planned.
 
 ### Motivation
 
@@ -271,34 +277,34 @@ Declare two complementary tools in `python3/vimini/agent/chat.py`:
 
 ### Implementation Plan
 
-1. **Vim Buffer Inspection Helpers (`python3/vimini/context.py`)**
-   - Add helpers to collect open buffer metadata (`list_open_buffers`), track
-     the last active non-Vimini buffer/window, read a buffer or line range
-     (`read_buffer`), and compute an in-memory-vs-disk unified diff via
-     `difflib.unified_diff` when `diff_only=True`.
-2. **IPC Support (`python3/vimini/agent/chat.py`, `python3/vimini/chat.py`, `python3/vimini/agent/comms.py`)**
-   - Support structured response payloads for client-handled read-only tools
-     (`list_open_buffers`, `read_buffer`), including error/timeout handling if
-     the buffer was closed before the read completes.
-3. **Agent Tool Declarations & System Prompt (`python3/vimini/agent/chat.py`)**
-   - Register `list_open_buffers` and `read_buffer` as `FunctionDeclaration`s.
-   - Add system prompt guidance instructing the agent to inspect open buffers
-     when the user refers to an open file, prefer `git_grep`/`read_file` when
-     the buffer is unmodified on disk, and use `read_buffer` (with `diff_only`
-     or line ranges when appropriate) when the buffer has unsaved changes or
-     cursor-local context is needed.
-4. **Tests**
-   - Add unit tests in `tests/` (patching `vim.buffers` and `vim.windows` via
-     `patch.object`) covering:
-     - Filtering out Vimini internal/unlisted buffers and identifying `active`,
-       `visible`, `modified`, `cursor_line`, and `in_project`
-     - Enforcing project-root boundaries (blocking out-of-project buffers)
-     - `read_buffer` full content, line-range slicing, `diff_only` unified
-       diff output, closed/missing buffer errors, and truncation limits
-     - Agent-to-Vim IPC round-trip and tool dispatch
-5. **Documentation**
-   - Document open-buffer inspection behavior and privacy boundaries in
-     `README.md` and `doc/vimini.txt`.
+- [ ] **1. Vim Buffer Inspection Helpers (`python3/vimini/context.py`)**
+  - Add helpers to collect open buffer metadata (`list_open_buffers`), track
+    the last active non-Vimini buffer/window, read a buffer or line range
+    (`read_buffer`), and compute an in-memory-vs-disk unified diff via
+    `difflib.unified_diff` when `diff_only=True`.
+- [ ] **2. IPC Support (`python3/vimini/agent/chat.py`, `python3/vimini/chat.py`, `python3/vimini/agent/comms.py`)**
+  - Support structured response payloads for client-handled read-only tools
+    (`list_open_buffers`, `read_buffer`), including error/timeout handling if
+    the buffer was closed before the read completes.
+- [ ] **3. Agent Tool Declarations & System Prompt (`python3/vimini/agent/chat.py`)**
+  - Register `list_open_buffers` and `read_buffer` as `FunctionDeclaration`s.
+  - Add system prompt guidance instructing the agent to inspect open buffers
+    when the user refers to an open file, prefer `git_grep`/`read_file` when
+    the buffer is unmodified on disk, and use `read_buffer` (with `diff_only`
+    or line ranges when appropriate) when the buffer has unsaved changes or
+    cursor-local context is needed.
+- [ ] **4. Tests**
+  - Add unit tests in `tests/` (patching `vim.buffers` and `vim.windows` via
+    `patch.object`) covering:
+    - Filtering out Vimini internal/unlisted buffers and identifying `active`,
+      `visible`, `modified`, `cursor_line`, and `in_project`
+    - Enforcing project-root boundaries (blocking out-of-project buffers)
+    - `read_buffer` full content, line-range slicing, `diff_only` unified
+      diff output, closed/missing buffer errors, and truncation limits
+    - Agent-to-Vim IPC round-trip and tool dispatch
+- [ ] **5. Documentation**
+  - Document open-buffer inspection behavior and privacy boundaries in
+    `README.md` and `doc/vimini.txt`.
 
 ### Open Questions / Future Extensions
 
@@ -311,7 +317,12 @@ Declare two complementary tools in `python3/vimini/agent/chat.py`:
 
 ---
 
-## Conversation Compaction & Token/Cache Management
+## Conversation Compaction & Token/Cache Management [Partially Implemented]
+
+**Status:** Partially implemented — per-turn token and cache telemetry across
+all three backends (with local character-heuristic fallback and `:ViminiStatus`
+reporting) is implemented; conversation compaction (`/compact`),
+auto-compaction, and companion caching/tool-output optimizations remain planned.
 
 ### Motivation
 
@@ -346,28 +357,29 @@ input token counts bounded and preserving prompt-cache efficiency.
   token threshold, and clearly display before/after token savings in the chat
   buffer.
 
-### Token Usage & Cache Telemetry
+### Token Usage & Cache Telemetry [Implemented]
 
 Extend `StreamChunk` (`python3/vimini/common/backends/base.py`) and backend
 streaming loops to capture per-turn usage metadata from existing responses:
 
-- **Gemini (`python3/vimini/common/backends/genai_backend.py`)**: Read
+- [x] **Gemini (`python3/vimini/common/backends/genai_backend.py`)**: Read
   `chunk.usage_metadata` from the final streamed chunk
   (`prompt_token_count`, `cached_content_token_count`,
   `candidates_token_count`, `thoughts_token_count`).
-- **Anthropic (`python3/vimini/common/backends/anthropic_backend.py`)**: Read
+- [x] **Anthropic (`python3/vimini/common/backends/anthropic_backend.py`)**: Read
   `message.usage` from SSE `message_start` (`input_tokens`,
   `cache_creation_input_tokens`, `cache_read_input_tokens`) and
   `usage.output_tokens` from `message_delta`.
-- **Proxy / OpenAI (`python3/vimini/common/backends/proxy_backend.py`)**: Add
+- [x] **Proxy / OpenAI (`python3/vimini/common/backends/proxy_backend.py`)**: Add
   `"stream_options": {"include_usage": True}` to streaming `/chat/completions`
   requests (with graceful fallback if an upstream proxy rejects or omits it)
   and read `usage` (`prompt_tokens`, `completion_tokens`,
   `prompt_tokens_details.cached_tokens`) from the final chunk.
-- **Fallback estimation**: If a backend/proxy omits usage metadata, fall back
-  to optional provider count APIs (`client.models.count_tokens` for Gemini,
-  `POST /v1/messages/count_tokens` for Anthropic) or a lightweight local
-  character heuristic (`len(text) // 4`).
+- **Fallback estimation** *(partially implemented)*:
+  - [x] Lightweight local character heuristic (`len(text) // 4`) when a
+    backend/proxy omits usage metadata.
+  - [ ] Optional provider count APIs (`client.models.count_tokens` for Gemini,
+    `POST /v1/messages/count_tokens` for Anthropic).
 
 ### Two-Layer Compaction Design
 
@@ -460,32 +472,34 @@ tool-output improvements across the codebase:
 
 ### Implementation Plan
 
-1. **Usage Metadata Support (`base.py`, `genai_backend.py`, `anthropic_backend.py`, `proxy_backend.py`)**
-   - Add optional `usage` dataclass/dict support to `StreamChunk` and capture
-     provider token + cache counts on every chat turn.
-   - Add a `compact_history(...)` or `reset_history(messages)` method on
-     `BaseChatSession` implemented by all three backends.
-2. **Compaction Engine (`python3/vimini/agent/chat.py` / new helper module)**
-   - Implement clean turn-boundary detection, Layer 1 deterministic pruning,
-     Layer 2 summarization prompt + API dispatch (cache-warm and out-of-band
-     modes), and session history replacement.
-   - Enforce auto-compact checks between turns when configured.
-3. **Vim Chat Integration (`python3/vimini/chat.py`)**
-   - Parse `/compact [optional instructions]` in chat input, dispatch to
-     `ChatSession`, and display compaction progress and before/after token
-     counts in the chat buffer.
-4. **Tests**
-   - Add unit tests in `tests/` covering:
-     - Usage metadata extraction across Gemini, Anthropic, and Proxy streams
-     - Safe turn-boundary splitting (never stranding `tool_use` / `tool_result`)
-     - Layer 1 pruning of superseded `read_file` and oversized tool outputs
-     - `/compact` IPC flow, summary generation, and local session reset for all
-       three backends
-     - Auto-compaction threshold triggering and error recovery (preserving
-       existing history if the summarization call fails)
-5. **Documentation**
-   - Document `/compact`, token usage reporting, and configuration options in
-     `README.md` and `doc/vimini.txt`.
+- [ ] **1. Usage Metadata Support (`base.py`, `genai_backend.py`, `anthropic_backend.py`, `proxy_backend.py`)** *(partially implemented)*
+  - [x] Add optional `usage` dataclass/dict support to `StreamChunk` and
+    capture provider token + cache counts on every chat turn.
+  - [ ] Add a `compact_history(...)` or `reset_history(messages)` method on
+    `BaseChatSession` implemented by all three backends.
+- [ ] **2. Compaction Engine (`python3/vimini/agent/chat.py` / new helper module)**
+  - Implement clean turn-boundary detection, Layer 1 deterministic pruning,
+    Layer 2 summarization prompt + API dispatch (cache-warm and out-of-band
+    modes), and session history replacement.
+  - Enforce auto-compact checks between turns when configured.
+- [ ] **3. Vim Chat Integration (`python3/vimini/chat.py`)**
+  - Parse `/compact [optional instructions]` in chat input, dispatch to
+    `ChatSession`, and display compaction progress and before/after token
+    counts in the chat buffer.
+- [ ] **4. Tests** *(partially implemented)*
+  - Add unit tests in `tests/` covering:
+    - [x] Usage metadata extraction across Gemini, Anthropic, and Proxy streams
+    - [ ] Safe turn-boundary splitting (never stranding `tool_use` / `tool_result`)
+    - [ ] Layer 1 pruning of superseded `read_file` and oversized tool outputs
+    - [ ] `/compact` IPC flow, summary generation, and local session reset for all
+      three backends
+    - [ ] Auto-compaction threshold triggering and error recovery (preserving
+      existing history if the summarization call fails)
+- [ ] **5. Documentation** *(partially implemented)*
+  - [x] Document token usage reporting (`:ViminiStatus`) in `README.md` and
+    `doc/vimini.txt`.
+  - [ ] Document `/compact` and compaction configuration options in `README.md`
+    and `doc/vimini.txt`.
 
 ### Open Questions / Future Extensions
 
@@ -501,7 +515,12 @@ tool-output improvements across the codebase:
 
 ---
 
-## Optional Stateful Server-Side Chat Sessions
+## Optional Stateful Server-Side Chat Sessions [Implemented]
+
+**Status:** Implemented — global and per-backend configuration, OpenAI Responses
+API, Gemini Interactions API, Anthropic Message Threads, `:ViminiStatus`
+telemetry, unit tests, and documentation are complete. See *Open Questions /
+Future Extensions* for optional follow-ups.
 
 ### Motivation
 
@@ -637,34 +656,34 @@ sessions.
 
 ### Implementation Plan
 
-1. **Phase 1 — Configuration, Backend Plumbing & Telemetry**
-   - Add `use_stateful_api` global config (default `True`) and optional
-     per-backend override in `python3/vimini/common/config.py`.
-   - Expose `use_stateful_api` in `:ViminiGlobalConfig`
-     (`python3/vimini/config.py`).
-   - Propagate `use_stateful_api` in `python3/vimini/common/backends/__init__.py`
-     and backend constructors; add `get_session_mode()` to `BaseChatSession`
-     and surface it in `ChatSession` and `:ViminiStatus`.
-2. **Phase 2 — OpenAI Responses API (`ProxyBackend`)**
-   - Implement Responses API tool schema conversion, SSE parser, usage parser,
-     `previous_response_id` delta chaining, local shadow history, turn-1
-     capability fallback, and mid-session expired-ID recovery.
-3. **Phase 3 — Gemini Interactions API (`GenAIBackend`)**
-   - Implement runtime `client.interactions` detection,
-     `previous_interaction_id` chaining, tool-response deltas, and fallback to
-     `client.chats.create(...)`.
-4. **Phase 4 — Anthropic Message Threads (`AnthropicBackend`)**
-   - Implement `/v1/messages` Message Threads beta header merging,
-     `thread: create` / `thread: continue` streaming, `message_start`/`message_stop`
-     ID tracking, shadow-history replay on `thread_not_found` (with
-     `continue_unthreaded` degradation on repeated failure), and turn-1
-     capability fallback to stateless `/v1/messages`.
-5. **Phase 5 — Tests & Documentation**
-   - Add unit tests for config defaults/validation/UI, Responses API streaming,
-     tool calls, fallback stickiness, mid-session recovery, usage extraction,
-     Gemini capability detection/fallback, Anthropic Message Threads streaming,
-     replay/fallback, and `:ViminiStatus` display.
-   - Update `README.md` and `doc/vimini.txt`.
+- [x] **Phase 1 — Configuration, Backend Plumbing & Telemetry**
+  - Add `use_stateful_api` global config (default `True`) and optional
+    per-backend override in `python3/vimini/common/config.py`.
+  - Expose `use_stateful_api` in `:ViminiGlobalConfig`
+    (`python3/vimini/config.py`).
+  - Propagate `use_stateful_api` in `python3/vimini/common/backends/__init__.py`
+    and backend constructors; add `get_session_mode()` to `BaseChatSession`
+    and surface it in `ChatSession` and `:ViminiStatus`.
+- [x] **Phase 2 — OpenAI Responses API (`ProxyBackend`)**
+  - Implement Responses API tool schema conversion, SSE parser, usage parser,
+    `previous_response_id` delta chaining, local shadow history, turn-1
+    capability fallback, and mid-session expired-ID recovery.
+- [x] **Phase 3 — Gemini Interactions API (`GenAIBackend`)**
+  - Implement runtime `client.interactions` detection,
+    `previous_interaction_id` chaining, tool-response deltas, and fallback to
+    `client.chats.create(...)`.
+- [x] **Phase 4 — Anthropic Message Threads (`AnthropicBackend`)**
+  - Implement `/v1/messages` Message Threads beta header merging,
+    `thread: create` / `thread: continue` streaming, `message_start`/`message_stop`
+    ID tracking, shadow-history replay on `thread_not_found` (with
+    `continue_unthreaded` degradation on repeated failure), and turn-1
+    capability fallback to stateless `/v1/messages`.
+- [x] **Phase 5 — Tests & Documentation**
+  - Add unit tests for config defaults/validation/UI, Responses API streaming,
+    tool calls, fallback stickiness, mid-session recovery, usage extraction,
+    Gemini capability detection/fallback, Anthropic Message Threads streaming,
+    replay/fallback, and `:ViminiStatus` display.
+  - Update `README.md` and `doc/vimini.txt`.
 
 ### Open Questions / Future Extensions
 
