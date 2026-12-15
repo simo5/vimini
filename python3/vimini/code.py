@@ -1,6 +1,7 @@
 import vim
 import os, subprocess, tempfile, re
 from vimini import util, context, title
+from vimini.common.util import _process_x_diff_chunks, normalize_patch_diff
 from vimini.handler import StreamBufferHandler, register_handler, unregister_handler
 
 # Global data store keyed by buffer number to exchange data between python calls.
@@ -218,93 +219,6 @@ def code(prompt, verbose=False):
     }
 
     util.send_channel_request(req)
-
-
-def _process_x_diff_chunks(ai_generated_code, relative_path, file_exists):
-    """
-    Helper function to parse x-diff chunks, fix the --- and +++ paths,
-    and recount/adjust the line counters in @@ headers if they are incorrect.
-    """
-    lines = ai_generated_code.strip("\n").split("\n")
-    if not lines or (len(lines) == 1 and not lines[0]):
-        return []
-
-    if not lines[0].startswith("diff"):
-        lines.insert(0, f"diff --git a/{relative_path} b/{relative_path}")
-
-    fixed_lines = []
-    current_hunk_header = None
-    current_hunk_data = []
-
-    def flush_hunk():
-        nonlocal current_hunk_header, current_hunk_data
-        if current_hunk_header is None:
-            return
-
-        minus_count = 0
-        plus_count = 0
-        for hl in current_hunk_data:
-            if hl.startswith("-"):
-                minus_count += 1
-            elif hl.startswith("+"):
-                plus_count += 1
-            elif hl.startswith("\\"):
-                pass
-            else:
-                minus_count += 1
-                plus_count += 1
-
-        m = re.match(
-            r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$", current_hunk_header
-        )
-        if m:
-            start_minus = m.group(1)
-            start_plus = m.group(2)
-            rest = m.group(3)
-
-            new_minus_str = (
-                f"{start_minus},{minus_count}" if minus_count != 1 else start_minus
-            )
-            new_plus_str = (
-                f"{start_plus},{plus_count}" if plus_count != 1 else start_plus
-            )
-
-            fixed_header = f"@@ -{new_minus_str} +{new_plus_str} @@{rest}"
-            fixed_lines.append(fixed_header)
-        else:
-            fixed_lines.append(current_hunk_header)
-
-        fixed_lines.extend(current_hunk_data)
-        current_hunk_header = None
-        current_hunk_data = []
-
-    for line in lines:
-        if line.startswith("@@ "):
-            flush_hunk()
-            current_hunk_header = line
-        elif current_hunk_header is not None:
-            current_hunk_data.append(line)
-        else:
-            if line.startswith("--- "):
-                path = line[4:].strip()
-                if path == "/dev/null":
-                    fixed_lines.append(line)
-                else:
-                    if not file_exists:
-                        fixed_lines.append("--- /dev/null")
-                    else:
-                        fixed_lines.append(f"--- a/{relative_path}")
-            elif line.startswith("+++ "):
-                path = line[4:].strip()
-                if path == "/dev/null":
-                    fixed_lines.append(line)
-                else:
-                    fixed_lines.append(f"+++ b/{relative_path}")
-            else:
-                fixed_lines.append(line)
-
-    flush_hunk()
-    return fixed_lines
 
 
 def show_diff():

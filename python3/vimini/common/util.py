@@ -1449,6 +1449,404 @@ def generate_diff_for_file(file_path, file_content, project_root=None):
     return diff_text, None
 
 
+def _process_x_diff_chunks(ai_generated_code, relative_path, file_exists):
+    """
+    Helper function to parse x-diff chunks, fix the --- and +++ paths,
+    and recount/adjust the line counters in @@ headers if they are incorrect.
+    """
+    lines = str(ai_generated_code).strip("\n").split("\n")
+    if not lines or (len(lines) == 1 and not lines[0]):
+        return []
+
+    if not lines[0].startswith("diff"):
+        lines.insert(0, f"diff --git a/{relative_path} b/{relative_path}")
+
+    fixed_lines = []
+    current_hunk_header = None
+    current_hunk_data = []
+
+    def flush_hunk():
+        nonlocal current_hunk_header, current_hunk_data
+        if current_hunk_header is None:
+            return
+
+        minus_count = 0
+        plus_count = 0
+        for hl in current_hunk_data:
+            if hl.startswith("-"):
+                minus_count += 1
+            elif hl.startswith("+"):
+                plus_count += 1
+            elif hl.startswith("\\"):
+                pass
+            else:
+                minus_count += 1
+                plus_count += 1
+
+        m = re.match(
+            r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$", current_hunk_header
+        )
+        if m:
+            start_minus = m.group(1)
+            start_plus = m.group(2)
+            rest = m.group(3)
+
+            new_minus_str = (
+                f"{start_minus},{minus_count}" if minus_count != 1 else start_minus
+            )
+            new_plus_str = (
+                f"{start_plus},{plus_count}" if plus_count != 1 else start_plus
+            )
+
+            fixed_header = f"@@ -{new_minus_str} +{new_plus_str} @@{rest}"
+            fixed_lines.append(fixed_header)
+        else:
+            fixed_lines.append(current_hunk_header)
+
+        fixed_lines.extend(current_hunk_data)
+        current_hunk_header = None
+        current_hunk_data = []
+
+    for line in lines:
+        if line.startswith("@@ "):
+            flush_hunk()
+            current_hunk_header = line
+        elif current_hunk_header is not None:
+            current_hunk_data.append(line)
+        else:
+            if line.startswith("--- "):
+                path = line[4:].strip()
+                if path == "/dev/null":
+                    fixed_lines.append(line)
+                else:
+                    if not file_exists:
+                        fixed_lines.append("--- /dev/null")
+                    else:
+                        fixed_lines.append(f"--- a/{relative_path}")
+            elif line.startswith("+++ "):
+                path = line[4:].strip()
+                if path == "/dev/null":
+                    fixed_lines.append(line)
+                else:
+                    fixed_lines.append(f"+++ b/{relative_path}")
+            else:
+                fixed_lines.append(line)
+
+    flush_hunk()
+    return fixed_lines
+
+
+def normalize_patch_diff(diff_content, project_root=None):
+    """
+    Parses a unified diff into file chunks, validates relative paths,
+    and recalculates @@ hunk counters if needed using _process_x_diff_chunks.
+    Returns the normalized unified diff string.
+    """
+    if not diff_content or not str(diff_content).strip():
+        return ""
+    if not project_root:
+        project_root = get_project_root()
+    else:
+        project_root = os.path.realpath(project_root)
+
+    fixed_lines = []
+    raw_chunks = []
+    current_chunk = []
+    for line in str(diff_content).strip("\n").split("\n"):
+        if line.startswith("diff --git ") or line.startswith("--- "):
+            if current_chunk and any(
+                l.startswith("@@ ") or l.startswith("+++ ") for l in current_chunk
+            ):
+                raw_chunks.append(current_chunk)
+                current_chunk = []
+        current_chunk.append(line)
+    if current_chunk:
+        raw_chunks.append(current_chunk)
+
+    for chunk in raw_chunks:
+        rel_path = None
+        for l in chunk:
+            if l.startswith("--- "):
+                p = l[4:].strip().split("\t")[0]
+                if p != "/dev/null":
+                    if p.startswith("a/"):
+                        p = p[2:]
+                    rel_path = p
+                    break
+            elif l.startswith("+++ "):
+                p = l[4:].strip().split("\t")[0]
+                if p != "/dev/null":
+                    if p.startswith("b/"):
+                        p = p[2:]
+                    rel_path = p
+                    break
+            elif l.startswith("diff --git "):
+                parts = l.split()
+                if len(parts) >= 4:
+                    p = parts[3]
+                    if p.startswith("b/"):
+                        p = p[2:]
+                    elif p.startswith("a/"):
+                        p = p[2:]
+                    rel_path = p
+                    break
+
+        abs_path = os.path.join(project_root, rel_path) if rel_path else None
+        file_exists = os.path.exists(abs_path) if abs_path else True
+        chunk_str = "\n".join(chunk)
+        processed = _process_x_diff_chunks(chunk_str, rel_path or "", file_exists)
+        if processed:
+            fixed_lines.extend(processed)
+        else:
+            fixed_lines.extend(chunk)
+
+    if fixed_lines:
+        return "\n".join(fixed_lines) + "\n"
+    return str(diff_content)
+
+
+def extract_patch_files(diff_content, project_root=None):
+    """
+    Parses a unified diff and extracts all target relative file paths.
+    Validates that no paths attempt path traversal or escape project_root.
+    Returns (list_of_relative_paths, error_message).
+    """
+    if not diff_content or not str(diff_content).strip():
+        return [], "Patch diff content is empty."
+
+    if not project_root:
+        project_root = get_project_root()
+    else:
+        project_root = os.path.realpath(project_root)
+
+    modified_files = []
+    seen = set()
+
+    for line in str(diff_content).splitlines():
+        if line.startswith("--- ") or line.startswith("+++ "):
+            path_part = line[4:].split("\t")[0].strip()
+            if path_part == "/dev/null":
+                continue
+            if path_part.startswith("a/") or path_part.startswith("b/"):
+                path_part = path_part[2:]
+
+            if not path_part or path_part in seen:
+                continue
+
+            if os.path.isabs(path_part):
+                return (
+                    [],
+                    f"Security error: Absolute file paths are not permitted in patch: {path_part}",
+                )
+
+            parts = [
+                p for p in path_part.replace("\\", "/").split("/") if p and p != "."
+            ]
+            if ".." in parts:
+                return (
+                    [],
+                    f"Security error: Path traversal is not permitted: {path_part}",
+                )
+
+            target_path = os.path.realpath(os.path.join(project_root, path_part))
+            try:
+                if os.path.commonpath([project_root, target_path]) != project_root:
+                    return (
+                        [],
+                        f"Security error: Cannot modify files outside the project: {path_part}",
+                    )
+            except ValueError:
+                return (
+                    [],
+                    f"Security error: Invalid path or cross-drive traversal for {path_part}",
+                )
+
+            seen.add(path_part)
+            modified_files.append(path_part)
+
+    if not modified_files:
+        return [], "No valid target files found in patch."
+
+    return modified_files, None
+
+
+def verify_patch_in_sandbox(diff_content, project_root=None):
+    """
+    Safely tests applying a patch diff in an isolated temporary directory
+    containing copies of only the affected target files.
+    Ensures that the tool cannot modify any files outside of the jailed
+    sandbox directory.
+
+    Returns (success: bool, error_message: str | None).
+    """
+    if not diff_content or not str(diff_content).strip():
+        return False, "Patch diff content is empty."
+
+    if not project_root:
+        project_root = get_project_root()
+    else:
+        project_root = os.path.realpath(project_root)
+
+    if not os.path.isdir(project_root):
+        return False, f"Project root directory does not exist: {project_root}"
+
+    files, err = extract_patch_files(diff_content, project_root)
+    if err:
+        return False, err
+
+    sandbox_dir = tempfile.mkdtemp(prefix="vimini_patch_sandbox_")
+    try:
+        real_sandbox = os.path.realpath(sandbox_dir)
+
+        # Stage only target files into the sandbox with strict path containment
+        for rel_path in files:
+            norm_rel = os.path.normpath(rel_path)
+            if norm_rel.startswith("..") or os.path.isabs(norm_rel):
+                return False, f"Security error: Target path escapes sandbox: {rel_path}"
+
+            sandbox_target = os.path.abspath(os.path.join(real_sandbox, norm_rel))
+            try:
+                if os.path.commonpath([real_sandbox, sandbox_target]) != real_sandbox:
+                    return (
+                        False,
+                        f"Security error: Target path escapes sandbox: {rel_path}",
+                    )
+            except ValueError:
+                return False, f"Security error: Invalid sandbox path for {rel_path}"
+
+            source_target = os.path.join(project_root, norm_rel)
+            real_source = os.path.realpath(source_target)
+
+            try:
+                if os.path.commonpath([project_root, real_source]) != project_root:
+                    return (
+                        False,
+                        f"Security error: Source path escapes project: {rel_path}",
+                    )
+            except ValueError:
+                return False, f"Security error: Invalid source path for {rel_path}"
+
+            if os.path.exists(real_source):
+                if os.path.islink(source_target):
+                    link_dest = os.path.realpath(source_target)
+                    try:
+                        if (
+                            os.path.commonpath([project_root, link_dest])
+                            != project_root
+                        ):
+                            return (
+                                False,
+                                f"Security error: Symlink targets outside project: {rel_path}",
+                            )
+                    except ValueError:
+                        return (
+                            False,
+                            f"Security error: Invalid symlink target for {rel_path}",
+                        )
+
+                if os.path.isfile(real_source):
+                    os.makedirs(os.path.dirname(sandbox_target), exist_ok=True)
+                    shutil.copy2(real_source, sandbox_target)
+                elif os.path.isdir(real_source):
+                    return (
+                        False,
+                        f"Target path '{rel_path}' is a directory, not a file.",
+                    )
+            else:
+                os.makedirs(os.path.dirname(sandbox_target), exist_ok=True)
+
+        # Run patch test in the sandbox
+        patch_cmd = ["patch", "-p1", "-N", "-r", "-", "--batch"]
+        patch_ran = False
+        try:
+            res = subprocess.run(
+                patch_cmd,
+                input=diff_content,
+                encoding="utf-8",
+                errors="replace",
+                text=True,
+                check=False,
+                capture_output=True,
+                cwd=real_sandbox,
+                timeout=10,
+            )
+            patch_ran = True
+            if res.returncode != 0:
+                stdout_str = res.stdout.strip() if res.stdout else ""
+                stderr_str = res.stderr.strip() if res.stderr else ""
+                out_parts = []
+                if stdout_str:
+                    out_parts.append(stdout_str)
+                if stderr_str:
+                    out_parts.append(stderr_str)
+                err_detail = "\n".join(out_parts) or f"exit code {res.returncode}"
+                return False, f"Patch command failed:\n{err_detail}"
+        except FileNotFoundError:
+            pass
+        except subprocess.TimeoutExpired:
+            return False, "Patch command timed out during sandbox pre-validation."
+
+        if not patch_ran:
+            try:
+                subprocess.run(
+                    ["git", "init", "-q"],
+                    cwd=real_sandbox,
+                    check=False,
+                    capture_output=True,
+                    timeout=5,
+                )
+                git_cmd = [
+                    "git",
+                    "-C",
+                    real_sandbox,
+                    "apply",
+                    "--whitespace=nowarn",
+                    "-",
+                ]
+                res = subprocess.run(
+                    git_cmd,
+                    input=diff_content,
+                    encoding="utf-8",
+                    errors="replace",
+                    text=True,
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+                if res.returncode != 0:
+                    err_detail = (
+                        res.stderr or res.stdout or "git apply failed"
+                    ).strip()
+                    return False, f"Git apply failed:\n{err_detail}"
+            except Exception as e:
+                return False, f"Error running patch pre-validation: {e}"
+
+        # Post-patch containment check: verify that no symlinks escaped sandbox
+        for root, dirs, fnames in os.walk(real_sandbox, followlinks=False):
+            for name in dirs + fnames:
+                full_path = os.path.join(root, name)
+                if os.path.islink(full_path):
+                    link_dest = os.path.realpath(full_path)
+                    try:
+                        if (
+                            os.path.commonpath([real_sandbox, link_dest])
+                            != real_sandbox
+                        ):
+                            return (
+                                False,
+                                "Security error: Patch created a symlink escaping the sandbox.",
+                            )
+                    except ValueError:
+                        return (
+                            False,
+                            "Security error: Patch created an invalid symlink.",
+                        )
+
+        return True, None
+    finally:
+        shutil.rmtree(sandbox_dir, ignore_errors=True)
+
+
 def resolve_worktree_dir(worktree_base, repo_path=None):
     """
     Resolves the base directory for git worktrees.

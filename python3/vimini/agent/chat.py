@@ -26,6 +26,9 @@ from vimini.common.util import (
     git_grep,
     git_diff,
     generate_diff_for_file,
+    normalize_patch_diff,
+    extract_patch_files,
+    verify_patch_in_sandbox,
 )
 from vimini.common.config import (
     get_global_config,
@@ -607,32 +610,9 @@ def validate_patch_is_safe(temp_file_path, project_root=None):
     except Exception as e:
         return False, f"Error reading temp file: {e}"
 
-    modified_files = set()
-    for line in diff_content.split("\n"):
-        if line.startswith("--- ") or line.startswith("+++ "):
-            path_part = line[4:].split("\t")[0].strip()
-            if path_part == "/dev/null":
-                continue
-            if path_part.startswith("a/") or path_part.startswith("b/"):
-                path_part = path_part[2:]
-
-            target_path = os.path.realpath(os.path.join(project_root, path_part))
-            try:
-                if os.path.commonpath([project_root, target_path]) != project_root:
-                    return (
-                        False,
-                        f"You are not permitted to modify files outside the project: {path_part}",
-                    )
-            except ValueError:
-                return (
-                    False,
-                    f"Path resolution failed for {path_part}. You are not permitted to modify files outside the project.",
-                )
-
-            modified_files.add(path_part)
-
-    if not modified_files:
-        return False, "No valid files found in patch to apply."
+    files, err = extract_patch_files(diff_content, project_root)
+    if err:
+        return False, err
 
     return True, "Patch is safe."
 
@@ -1565,6 +1545,35 @@ class ChatSession(CommSession):
                                 ToolResponse(
                                     name=tool_call.name,
                                     response="Patch failed: Neither valid 'file_content' (with 'file_path') nor 'diff_content' was provided.",
+                                    call_id=call_id,
+                                )
+                            )
+                            continue
+
+                        # Normalize diff headers and line counters if needed
+                        normalized_diff = normalize_patch_diff(
+                            diff_content, self.project_root
+                        )
+                        if normalized_diff:
+                            diff_content = normalized_diff
+
+                        # Pre-validate in isolated sandbox before prompting user
+                        can_apply, apply_err = verify_patch_in_sandbox(
+                            diff_content, self.project_root
+                        )
+                        if not can_apply:
+                            logger.info(
+                                f"Chat[{req_id}]: patch sandbox test-application failed: {apply_err}"
+                            )
+                            self.record_tool_call(tool_call.name, outcome="failed")
+                            responses.append(
+                                ToolResponse(
+                                    name=tool_call.name,
+                                    response=(
+                                        f"Patch failed to apply cleanly to the target files:\n{apply_err}\n"
+                                        "Please send the entire file contents using file_path and file_content, "
+                                        "or verify that the patch is properly formatted and retry."
+                                    ),
                                     call_id=call_id,
                                 )
                             )
