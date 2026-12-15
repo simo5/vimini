@@ -21,6 +21,7 @@ from vimini.common.util import (
     get_project_tool_config,
     get_web_fetch_permission,
     validate_tool_call,
+    normalize_patch_diff,
 )
 from vimini.common.sanitize import (
     MAX_COMMIT_SUBJECT_LENGTH,
@@ -28,7 +29,7 @@ from vimini.common.sanitize import (
     sanitize_commit_subject,
     sanitize_single_line,
 )
-from vimini.code import _DIFF_SEPARATOR, _process_x_diff_chunks
+from vimini.code import _DIFF_SEPARATOR
 from vimini.notify import notify_chat_user
 
 WAITING_MSG = "Waiting for prompt (p: prompt, c: commit)"
@@ -797,59 +798,9 @@ def _open_patch_buffer(temp_file, req_id, project_root=None):
                 )
                 project_root = os.getcwd()
 
-        fixed_lines = []
-        raw_chunks = []
-        current_chunk = []
-        for line in diff_content.strip("\n").split("\n"):
-            if line.startswith("diff --git ") or line.startswith("--- "):
-                if current_chunk and any(
-                    l.startswith("@@ ") or l.startswith("+++ ") for l in current_chunk
-                ):
-                    raw_chunks.append(current_chunk)
-                    current_chunk = []
-            current_chunk.append(line)
-        if current_chunk:
-            raw_chunks.append(current_chunk)
-
-        for chunk in raw_chunks:
-            rel_path = None
-            for l in chunk:
-                if l.startswith("--- "):
-                    p = l[4:].strip().split("\t")[0]
-                    if p != "/dev/null":
-                        if p.startswith("a/"):
-                            p = p[2:]
-                        rel_path = p
-                        break
-                elif l.startswith("+++ "):
-                    p = l[4:].strip().split("\t")[0]
-                    if p != "/dev/null":
-                        if p.startswith("b/"):
-                            p = p[2:]
-                        rel_path = p
-                        break
-                elif l.startswith("diff --git "):
-                    parts = l.split()
-                    if len(parts) >= 4:
-                        p = parts[3]
-                        if p.startswith("b/"):
-                            p = p[2:]
-                        elif p.startswith("a/"):
-                            p = p[2:]
-                        rel_path = p
-                        break
-
-            abs_path = os.path.join(project_root, rel_path) if rel_path else None
-            file_exists = os.path.exists(abs_path) if abs_path else True
-            chunk_str = "\n".join(chunk)
-            processed = _process_x_diff_chunks(chunk_str, rel_path or "", file_exists)
-            if processed:
-                fixed_lines.extend(processed)
-            else:
-                fixed_lines.extend(chunk)
-
-        if fixed_lines:
-            diff_content = "\n".join(fixed_lines) + "\n"
+        normalized = normalize_patch_diff(diff_content, project_root)
+        if normalized:
+            diff_content = normalized
     except Exception as e:
         util.log_info(f"Error processing patch temp file: {e}")
     if not project_root:
