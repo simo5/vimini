@@ -998,7 +998,10 @@ def _exec_in_buffer(buf_num, vim_cmds):
     except Exception:
         pass
     try:
-        win_id = int(vim.eval(f"bufwinid({int(buf_num)})"))
+        win_ids = vim.eval(f"win_findbuf({int(buf_num)})")
+        win_id = int(win_ids[0]) if win_ids else -1
+        if win_id <= 0:
+            win_id = int(vim.eval(f"bufwinid({int(buf_num)})"))
     except Exception:
         win_id = -1
     if win_id > 0:
@@ -1018,7 +1021,7 @@ def _install_inline_key_mappings(buf_num, valid_keys):
     if not _exec_in_buffer(buf_num, cmds):
         try:
             vim.command(
-                f"autocmd BufWinEnter <buffer={int(buf_num)}> ++once py3 from vimini.chat import _sync_inline_mappings; _sync_inline_mappings({int(buf_num)})"
+                f"autocmd BufEnter,BufWinEnter <buffer={int(buf_num)}> ++once py3 from vimini.chat import _sync_inline_mappings; _sync_inline_mappings({int(buf_num)})"
             )
         except Exception as e:
             util.log_info(f"Error scheduling inline key mappings: {e}")
