@@ -832,7 +832,7 @@ def test_inline_tool_permission_deny_and_hidden_buffer_fallback():
 
             cmds = [c.args[0] for c in vim.command.call_args_list]
             assert any(
-                "autocmd BufWinEnter <buffer=6> ++once" in c
+                "autocmd BufEnter,BufWinEnter <buffer=6> ++once" in c
                 and "_sync_inline_mappings(6)" in c
                 for c in cmds
             )
@@ -850,6 +850,73 @@ def test_inline_tool_permission_deny_and_hidden_buffer_fallback():
                 assert any("Denied (Build)." in line for line in chat_buf)
     finally:
         chat.unregister_handler("6")
+
+
+def test_inline_tool_permission_cross_tab_win_findbuf():
+    import vim
+
+    chat_buf = MockBuffer(["< run tests", "---"], number=7, name="[7] Vimini Chat")
+    chat_buf.vars["vimini_job_id"] = "7"
+    other_buf = MockBuffer(["code"], number=9, name="app.py")
+
+    h = chat.ChatChannelHandler("7", buffer=chat_buf)
+    chat.register_handler("7", h)
+
+    def fake_eval(expr):
+        # Simulate cross-tab scenario: bufwinid only searches current tab (returns -1)
+        if expr == "bufwinid(7)":
+            return -1
+        # win_findbuf searches across all tabs and finds window 2007 in another tab
+        if expr == "win_findbuf(7)":
+            return [2007]
+        return ""
+
+    def fake_project_config(key, **kwargs):
+        if key == "test-permission":
+            return "Ask"
+        if key == "chat-interaction":
+            return "inline"
+        return kwargs.get("default")
+
+    try:
+        with (
+            patch.object(vim, "buffers", [chat_buf, other_buf]),
+            patch.object(vim.current, "buffer", other_buf),
+            patch.object(vim, "eval", side_effect=fake_eval),
+            patch("vimini.chat.get_project_config", side_effect=fake_project_config),
+            patch("vimini.chat.send_agent_approval") as mock_send_approval,
+            patch("vimini.chat.notify_chat_user"),
+        ):
+            vim.command.reset_mock()
+            h.handle_response(
+                {
+                    "status": "tool_use_requested",
+                    "tool": "test_code",
+                    "command": "pytest",
+                }
+            )
+
+            # Key mappings must be installed via win_execute on window 2007 across tabs
+            cmds = [c.args[0] for c in vim.command.call_args_list]
+            for key in ("y", "Y", "n", "N"):
+                assert any(
+                    "win_execute(2007" in c and f"nnoremap <buffer><silent> {key} " in c
+                    for c in cmds
+                )
+
+            # Autocmd fallback was not needed because win_findbuf succeeded immediately
+            assert not any("autocmd BufEnter,BufWinEnter" in c for c in cmds)
+
+            # Answering 'y' invokes approval
+            vim.command.reset_mock()
+            chat._handle_inline_response(7, "y")
+            mock_send_approval.assert_called_once_with(True, "7")
+            assert h.pending_request is None
+            unmap_cmds = [c.args[0] for c in vim.command.call_args_list]
+            for key in ("y", "Y", "n", "N"):
+                assert any(f"silent! nunmap <buffer> {key}" in c for c in unmap_cmds)
+    finally:
+        chat.unregister_handler("7")
 
 
 def test_context_confirm_popup_strict_keys():
